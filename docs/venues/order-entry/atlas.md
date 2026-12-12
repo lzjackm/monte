@@ -5,7 +5,7 @@ Live trading on ATLAS perpetuals with orders an instruction key signs, sent over
 | | |
 | --- | --- |
 | **Products & IDs** | Perpetuals (`ATLAS.BTCUSDTP`, `market_id: 4294967297`) · spot markets refused |
-| **Transport** | Trading WS `/seq/ws` (signed transactions, JSON-RPC answers) + account WS `/account/ws` (`stream.orders`) on an `atlas-oe` worker; HTTP `/seq/tx` for recovery resends and shutdown cancels |
+| **Transport** | Trading WS `/seq/ws` (signed transactions, JSON-RPC answers) + account WS `/account/ws` (`stream.orders`) on an `atlas-oe` worker; HTTP `/seq/tx` for recovery's cancel resends and shutdown cancels |
 | **Auth & gas** | Instruction key (secp256k1) bound to the account by its owner; no gas |
 | **Order types** | Limit `Ioc` and `Gtc`, post-only on `Gtc` (`post_only` not required) |
 | **Client order IDs** | Yes (16 bytes, pre-ack cancels supported) |
@@ -16,7 +16,7 @@ Live trading on ATLAS perpetuals with orders an instruction key signs, sent over
 | **Startup** | Cancels this writer's orders on the market; other writers' orders are logged and left |
 | **Shutdown** | Cancel per order by client order ID over HTTP, then a sweep of this writer's orders (`shutdown_grace_secs`: `10` s) |
 | **Dead-man switch** | None |
-| **Reconnect & recovery** | Resubscribe after the last report applied, resend unanswered writes over HTTP, wait for fills, verify position |
+| **Reconnect & recovery** | Resubscribe after the last report applied, look up unanswered placements by client order ID (never resent), resend unanswered cancels over HTTP, wait for fills, verify position |
 | **Market data** | [ATLAS Market Data](../market-data/atlas.md) |
 
 ::: warning Watch out
@@ -68,8 +68,10 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | A position the fills do not explain, or a recovery that cannot finish | Fatal |
 
 - Recovery resubscribes the account stream after the last report applied (`afterReportNo`), so the venue replays every report missed, and opens a new trading socket. New requests are refused as not sent meanwhile.
-- Each write whose answer was lost is resent as the same bytes over `/seq/tx`. A resend of a transaction that applied is refused for its nonce and never applies twice. A placement refused for its nonce is then looked up by its client order ID (`getOrderByClOrdId`): found, it was placed; not found within the settle limit, it is rejected as not sent.
-- Recovery waits for every fill an ended order expects, then checks the position.
+- A placement whose answer was lost is never resent: if it never reached the venue, a resend would place it now, at a price chosen for then. It is looked up by its client order ID (`getOrderByClOrdId`) until found, or until its nonce is too old for the venue to take (75 s after it was signed: the venue's 60 s window, the 10 s the host clock may run ahead, and 5 s for reads to catch up). Found, it was placed; never found, it is rejected as not sent. Recovery can therefore take up to that long after a lost placement.
+- A cancel whose answer was lost is resent as the same bytes over `/seq/tx`; a resend of one that applied is refused for its nonce. Writes of a batch that were never attempted, because an earlier write failed, are rejected (or their cancels refused) as not sent at once.
+- Recovery waits for every fill an ended order expects, then checks the position. Where the answer and the order reports disagree on how much an order filled, it waits for the most any of them says.
+- An order report that ends an order without `filledSize`, or a fill without `tradeId`, is fatal. Ended orders and the trade IDs of their fills are kept for a while: a fill replayed with a trade ID already counted is skipped, while a new fill of an order that ended here, or a report saying it filled more than was counted, is fatal.
 - On a fatal, the worker cancels open orders by client order ID and sweeps this writer's orders on the market over HTTP.
 
 ## Timestamps

@@ -18,17 +18,27 @@
 //! A refusal is a JSON-RPC error, mapped to a [`RejectReason`] by its code
 //! ([`reject_reason`]). A cancel names the order by its client order ID, so
 //! it can go out before the placement's answer.
+//!
+//! A report that leaves out how much filled, or a fill without its trade ID,
+//! is fatal rather than read as nothing. Where the answer and the reports
+//! disagree on how much filled, the order waits for the most any of them
+//! says. Orders that ended, and the fills they counted, stay in a ledger
+//! for a while, so a report of one that arrives later is checked against
+//! it.
 
 mod client_ids;
+mod ledger;
 mod reports;
 
 use super::signing::{
     CancelOrder, ClientOrderId, Command, InstructionKey, Nonce, NonceChannel, OrderKind,
     OrderTarget, PlaceOrder, Side as AtlasSide, SignedTransaction, TimeInForce as AtlasTif,
+    nonce_millis,
 };
 use super::units::MarketUnits;
 use crate::worker::VenueEvent;
 pub(crate) use client_ids::{ClientOrderIds, client_order_id_hex, parse_client_order_id};
+use ledger::Ledger;
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
     CancelOrderRequest, ExecutionError, OrderEvent, RejectReason, SubmitOrderRequest,
@@ -42,8 +52,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 enum Placement {
     /// Waiting to be signed and sent.
     Queued,
-    /// Sent as JSON-RPC request `id`; the answer is due.
-    Sent { signed: SignedTransaction },
+    /// Sent; the answer is due. `signed_ms` is its nonce's Unix millisecond,
+    /// which bounds how long the venue may still apply it.
+    Sent {
+        signed: SignedTransaction,
+        signed_ms: u64,
+    },
     /// The venue placed it as `order_id` (`perp:1:48213`).
     Placed,
 }
@@ -98,6 +112,27 @@ pub(crate) enum CancelAction {
     /// The order never went out: cancelled here.
     CancelledLocally,
     Refused(RejectReason),
+}
+
+/// A write whose answer never came, as recovery settles it.
+#[derive(Debug)]
+pub(crate) enum Unanswered {
+    /// A cancel, resent as it is: one that already ran is refused, and one
+    /// that runs late cancels nothing it was not meant to.
+    Cancel {
+        rpc_id: u64,
+        internal_order_id: InternalOrderId,
+        envelope: String,
+    },
+    /// A placement, never resent: it may not have reached the venue, and a
+    /// resend would place it now, at a price chosen for then. The venue's
+    /// record of it settles it.
+    Placement {
+        rpc_id: u64,
+        internal_order_id: InternalOrderId,
+        client_order_id: ClientOrderId,
+        signed_ms: u64,
+    },
 }
 
 /// One signed request to send: its JSON-RPC text, and the requests it
@@ -177,6 +212,10 @@ pub(crate) struct AtlasOrders {
     /// The position, in quantity mantissas, signed.
     position: i64,
     cursor: ReportCursor,
+    /// Orders that ended here, with how much they counted as filled.
+    ended: Ledger<ClientOrderId, i64>,
+    /// The trade IDs of the fills those orders counted.
+    counted_fills: Ledger<String, ()>,
 }
 
 impl AtlasOrders {
@@ -204,6 +243,8 @@ impl AtlasOrders {
             next_rpc_id: 1,
             position: 0,
             cursor: ReportCursor::default(),
+            ended: Ledger::default(),
+            counted_fills: Ledger::default(),
         })
     }
 
@@ -420,6 +461,10 @@ impl AtlasOrders {
         let mut sends = Vec::with_capacity(queue.len());
         for (internal_order_id, is_cancel) in queue {
             let nonce = self.next_nonce(now);
+            let signed_ms = match nonce {
+                Nonce::Increasing(nonce) => nonce_millis(nonce),
+                Nonce::Gapless { .. } => now / 1_000_000,
+            };
             let rpc_id = self.next_rpc_id;
             let Some(order) = self.orders.get_mut(&internal_order_id) else {
                 continue;
@@ -441,7 +486,7 @@ impl AtlasOrders {
             if is_cancel {
                 order.cancel = CancelState::Sent { signed };
             } else {
-                order.placement = Placement::Sent { signed };
+                order.placement = Placement::Sent { signed, signed_ms };
             }
             self.next_rpc_id += 1;
             self.in_flight
@@ -455,30 +500,62 @@ impl AtlasOrders {
         sends
     }
 
-    /// The envelopes of every request whose answer never came, to resend as
-    /// they are: the venue applies a transaction once, and a resend of one
-    /// that applied is refused for its nonce.
-    pub(crate) fn unanswered(&self) -> Vec<(u64, InternalOrderId, bool, ClientOrderId, String)> {
+    /// A request [`Self::take_sends`] gave that was never written, because
+    /// an earlier write in its batch failed: refused as not sent, since the
+    /// venue never saw it.
+    pub(crate) fn unsent(&mut self, rpc_id: u64, now: Timestamp) -> Vec<VenueEvent> {
+        let Some((internal_order_id, is_cancel)) = self.in_flight.remove(&rpc_id) else {
+            return Vec::new();
+        };
+        let Some(order) = self.orders.get_mut(&internal_order_id) else {
+            return Vec::new();
+        };
+        let reason = RejectReason::NotSent("ATLAS connection lost before the send".to_owned());
+        if is_cancel {
+            order.cancel = CancelState::None;
+            return vec![VenueEvent::local(OrderEvent::CancelRejected {
+                timestamp: now,
+                internal_order_id,
+                reason,
+                transaction_hash: None,
+            })];
+        }
+        self.forget(&internal_order_id);
+        vec![VenueEvent::local(OrderEvent::Rejected {
+            timestamp: now,
+            internal_order_id,
+            reason,
+            transaction_hash: None,
+        })]
+    }
+
+    /// Every request written whose answer never came, in send order.
+    pub(crate) fn unanswered(&self) -> Vec<Unanswered> {
         let mut unanswered: Vec<_> = self
             .in_flight
             .iter()
             .filter_map(|(&rpc_id, (internal_order_id, is_cancel))| {
                 let order = self.orders.get(internal_order_id)?;
-                let signed = match (is_cancel, &order.placement, &order.cancel) {
-                    (false, Placement::Sent { signed, .. }, _) => signed,
-                    (true, _, CancelState::Sent { signed, .. }) => signed,
-                    _ => return None,
-                };
-                Some((
-                    rpc_id,
-                    internal_order_id.clone(),
-                    *is_cancel,
-                    order.client_order_id,
-                    signed.envelope_hex(),
-                ))
+                let internal_order_id = internal_order_id.clone();
+                match (is_cancel, &order.placement, &order.cancel) {
+                    (false, Placement::Sent { signed_ms, .. }, _) => Some(Unanswered::Placement {
+                        rpc_id,
+                        internal_order_id,
+                        client_order_id: order.client_order_id,
+                        signed_ms: *signed_ms,
+                    }),
+                    (true, _, CancelState::Sent { signed }) => Some(Unanswered::Cancel {
+                        rpc_id,
+                        internal_order_id,
+                        envelope: signed.envelope_hex(),
+                    }),
+                    _ => None,
+                }
             })
             .collect();
-        unanswered.sort_by_key(|entry| entry.0);
+        unanswered.sort_by_key(|entry| match entry {
+            Unanswered::Cancel { rpc_id, .. } | Unanswered::Placement { rpc_id, .. } => *rpc_id,
+        });
         unanswered
     }
 
@@ -568,14 +645,10 @@ impl AtlasOrders {
             transaction_hash: tx_id,
         })];
         events.append(&mut order.early_fills);
-        if accepted.leaves == 0 && order.ending.is_none() {
-            let ending = if accepted.filled >= order.command.quantity {
-                Ending::Filled
-            } else {
-                Ending::Expired
-            };
-            order.ending = Some((ending, accepted.filled));
-            order.ending_confirmed = true;
+        if accepted.leaves == 0 {
+            // An earlier report may have ended it already: the answer can
+            // still say more filled.
+            confirm_ending(internal_order_id, order, Ending::Expired, accepted.filled)?;
         }
         events.extend(self.finish(internal_order_id, now));
         Ok(events)
@@ -666,6 +739,10 @@ impl AtlasOrders {
     fn forget(&mut self, internal_order_id: &InternalOrderId) {
         if let Some(order) = self.orders.remove(internal_order_id) {
             self.by_client_order_id.remove(&order.client_order_id);
+            self.ended.insert(order.client_order_id, order.filled);
+            for trade_id in order.fill_ids {
+                self.counted_fills.insert(trade_id, ());
+            }
         }
     }
 
@@ -758,16 +835,25 @@ impl AtlasOrders {
         else {
             return Ok(Vec::new());
         };
+        let status = order["status"].as_str().unwrap_or_default();
+        let terminal = matches!(status, "filled" | "expired" | "cancelled");
         let Some(internal_order_id) = self.order_for(&client_order_id) else {
+            // An order that ended here: the report must not say more filled
+            // than it counted.
+            if let Some(&counted) = self.ended.get(&client_order_id)
+                && terminal
+                && Accepted::size(order, "filledSize", &self.units)? > counted
+            {
+                return Err(ExecutionError::new(format!(
+                    "ATLAS reports more filled than was counted when the order ended: {order}"
+                )));
+            }
             return Ok(Vec::new());
         };
-        let status = order["status"].as_str().unwrap_or_default();
-        let filled = order["filledSize"]
-            .as_str()
-            .map(|text| self.units.reported_quantity(text))
-            .transpose()
-            .map_err(ExecutionError::new)?
-            .unwrap_or(0);
+        if !terminal {
+            return Ok(Vec::new());
+        }
+        let filled = Accepted::size(order, "filledSize", &self.units)?;
         let Some(state) = self.orders.get_mut(&internal_order_id) else {
             return Ok(Vec::new());
         };
@@ -789,8 +875,7 @@ impl AtlasOrders {
         };
         // The report counts every fill, so it replaces an ending our cancel
         // reply guessed from the fills seen then.
-        state.ending = Some((ending, filled.max(state.ending.map_or(0, |(_, f)| f))));
-        state.ending_confirmed = true;
+        confirm_ending(&internal_order_id, state, ending, filled)?;
         if !matches!(state.placement, Placement::Placed) {
             return Ok(Vec::new());
         }
@@ -808,7 +893,11 @@ impl AtlasOrders {
             // Another market of the account: not this venue's.
             return Ok(Vec::new());
         }
-        let trade_id = fill["tradeId"].as_str().unwrap_or_default().to_owned();
+        let trade_id = fill["tradeId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ExecutionError::new(format!("ATLAS fill without tradeId: {fill}")))?
+            .to_owned();
         if fill["liquidation"].as_bool() == Some(true) || fill["kind"].is_string() {
             return Err(ExecutionError::new(format!(
                 "ATLAS reports a liquidation or assignment fill on {}: {fill}",
@@ -818,9 +907,21 @@ impl AtlasOrders {
         let client_order_id = fill["clOrdId"].as_str().and_then(parse_client_order_id);
         let internal_order_id = client_order_id.and_then(|id| self.order_for(&id));
         let Some(internal_order_id) = internal_order_id else {
+            if self.counted_fills.contains(&trade_id) {
+                // A fill already counted, replayed after a reconnect.
+                return Ok(Vec::new());
+            }
+            if client_order_id.is_some_and(|id| self.ids.issued_here(&id)) {
+                return Err(ExecutionError::new(format!(
+                    "ATLAS reports a fill on {} of an order that ended here without it: {fill}",
+                    self.units.symbol
+                )));
+            }
             if client_order_id.is_some_and(|id| self.ids.is_ours(&id)) {
-                // A fill of an order that already ended here, replayed after a
-                // reconnect: already counted.
+                // An order of an earlier session, which startup cancelled
+                // before the stream opened: its fills were in the position
+                // read then.
+                eprintln!("ATLAS: ignoring a fill of an earlier session's order: {fill}");
                 return Ok(Vec::new());
             }
             return Err(ExecutionError::new(format!(
@@ -901,6 +1002,41 @@ impl AtlasOrders {
         events.extend(self.finish(&internal_order_id, now));
         Ok(events)
     }
+}
+
+/// The venue's word that `order` ended, `filled` of it filled. Where the
+/// answer and the reports disagree, the order waits for the most any of
+/// them says; more than its size is fatal.
+fn confirm_ending(
+    internal_order_id: &InternalOrderId,
+    order: &mut Order,
+    ending: Ending,
+    filled: i64,
+) -> Result<(), ExecutionError> {
+    if filled > order.command.quantity {
+        return Err(ExecutionError::new(format!(
+            "ATLAS says more of {internal_order_id} filled than its size"
+        )));
+    }
+    let before = order.ending.filter(|_| order.ending_confirmed);
+    if let Some((_, said)) = before
+        && said != filled
+    {
+        eprintln!(
+            "ATLAS: sources disagree on how much of {internal_order_id} filled ({said} and \
+             {filled} mantissas); waiting for the larger"
+        );
+    }
+    let filled = filled.max(order.ending.map_or(0, |(_, said)| said));
+    let ending = match (order.ending, ending) {
+        _ if filled >= order.command.quantity => Ending::Filled,
+        // Our cancel already said; the rest is gone either way.
+        (Some((Ending::Cancelled, _)), Ending::Expired) => Ending::Cancelled,
+        (_, ending) => ending,
+    };
+    order.ending = Some((ending, filled));
+    order.ending_confirmed = true;
+    Ok(())
 }
 
 /// What a placement's answer, or the venue's record of the order, says.

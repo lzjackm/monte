@@ -478,15 +478,26 @@ impl Session {
         if !self.orders.has_queued() {
             return Ok(());
         }
-        for send in self.orders.take_sends(now_timestamp_ns()) {
+        let mut sends = self.orders.take_sends(now_timestamp_ns()).into_iter();
+        while let Some(send) = sends.next() {
             let started = now_timestamp_ns();
             let sent = send_text(&mut self.trading_socket, send.text).await;
             let done = sent.is_ok().then(now_timestamp_ns);
             self.untimed
                 .sent(&self.output, &send.requests, started, done);
-            // Unanswered even if the write failed: recovery resends it.
+            // Unanswered even if the write failed: it may have reached the
+            // venue, and recovery settles it.
             self.sent_at.insert(send.id, Instant::now());
             if let Err(error) = sent {
+                // The rest of the batch was never written: nothing to settle.
+                let now = now_timestamp_ns();
+                for unsent in sends {
+                    for internal_order_id in &unsent.requests {
+                        self.untimed.not_sent(&self.output, internal_order_id);
+                    }
+                    let events = self.orders.unsent(unsent.id, now);
+                    self.output.emit_all(events);
+                }
                 return Err(disconnected(format!("ATLAS send failed: {error}")));
             }
         }

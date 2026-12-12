@@ -5,19 +5,23 @@
 //!    report applied (`afterReportNo`), so the venue replays every order and
 //!    fill report missed, once and in order; the trading socket handshakes
 //!    again.
-//! 2. Settle every write whose answer was lost by resending its identical
-//!    bytes over HTTP (`/seq/tx`). The venue applies a transaction once: a
-//!    resend of one that applied is refused for its nonce, never placed
-//!    twice. A placement refused for its nonce (or with an outcome still
-//!    unknown) is then looked up by its client order ID: found, it was
-//!    placed; never found within the settle limit, it never ran.
+//! 2. Settle every write whose answer was lost. A placement is never
+//!    resent: if it never reached the venue, a resend would place it now, at
+//!    a price chosen for then. It is looked up by its client order ID
+//!    instead until found, or until its nonce is too old for the venue to
+//!    take, so that it can no longer apply. Found, it was placed; never
+//!    found, it never ran and is refused as not sent. A cancel is resent as
+//!    its identical bytes over HTTP (`/seq/tx`): the venue applies a
+//!    transaction once, and a cancel that ran late cancels nothing it was
+//!    not meant to. Writes of the batch never attempted were refused as not
+//!    sent when the send failed.
 //! 3. Wait for the fills every ended order still expects, from the replay.
 //! 4. Check that the account's position is what the fills add up to. A
 //!    mismatch means something was missed, and is fatal.
 //!
 //! While recovering, the strategy's requests are refused as not sent.
 
-use super::super::orders::{Reply, client_order_id_hex, outcome_unknown};
+use super::super::orders::{Reply, Unanswered, client_order_id_hex, outcome_unknown};
 use super::{Session, VENUE, open_account_stream, open_trading_socket};
 use crate::live_session::{
     Interrupt, SessionEnd, drain_commands_during_recovery, fatal, position_confirmed,
@@ -26,7 +30,18 @@ use crate::live_session::{
 use crate::worker::now_timestamp_ns;
 use futures_util::StreamExt;
 use monte_execution::ExecutionError;
+use std::time::Duration;
 use tokio::time::Instant;
+
+/// How long after its nonce's millisecond a placement may still apply: the
+/// venue takes an increasing nonce until it falls 60 s behind its clock,
+/// and the host's clock may run up to 10 s ahead; 5 s more for the account
+/// reads to catch up. Short in tests, which cannot wait that long.
+const NONCE_ADMISSION: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(75)
+};
 
 /// Nonce refusals: the transaction did not apply now, but one with its
 /// nonce, or a later one, may have.
@@ -74,8 +89,13 @@ impl Session {
         self.trading_heard = Instant::now();
         let settle_deadline = Instant::now() + self.limits.settle;
         self.settle_unanswered(settle_deadline).await?;
+        let settle_deadline = settle_deadline.max(Instant::now());
         self.await_fills(settle_deadline).await?;
         self.confirm_position(settle_deadline).await?;
+        // Settling may wait out a placement's nonce: the sockets were not
+        // read meanwhile.
+        self.account_heard = Instant::now();
+        self.trading_heard = Instant::now();
         if drain_commands_during_recovery(&mut self.commands, &self.output, VENUE) {
             return Err(SessionEnd::Shutdown);
         }
@@ -100,38 +120,63 @@ impl Session {
             })
     }
 
-    /// Resend each write whose answer was lost, and settle it from the
-    /// answer or the venue's record.
+    /// Settle each write whose answer was lost: a cancel from its resend's
+    /// answer, a placement from the venue's record of it.
     async fn settle_unanswered(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
-        for (rpc_id, internal_order_id, is_cancel, client_order_id, envelope) in
-            self.orders.unanswered()
-        {
-            self.sent_at.remove(&rpc_id);
-            let reply = match self.rest.send_tx(&envelope).await {
-                Ok(reply) => reply,
-                Err(error) => {
-                    eprintln!("ATLAS resend of {internal_order_id} failed: {error}");
-                    Reply::Error {
-                        code: -10011,
-                        message: error,
-                    }
+        for unanswered in self.orders.unanswered() {
+            match unanswered {
+                Unanswered::Cancel {
+                    rpc_id,
+                    internal_order_id,
+                    envelope,
+                } => {
+                    self.sent_at.remove(&rpc_id);
+                    let reply = match self.rest.send_tx(&envelope).await {
+                        Ok(reply) => reply,
+                        Err(error) => {
+                            eprintln!(
+                                "ATLAS resend of {internal_order_id}'s cancel failed: {error}"
+                            );
+                            Reply::Error {
+                                code: -10011,
+                                message: error,
+                            }
+                        }
+                    };
+                    let unsettled = matches!(&reply, Reply::Error { code, .. }
+                        if nonce_refusal(*code) || outcome_unknown(*code));
+                    let now = now_timestamp_ns();
+                    let events = if unsettled {
+                        self.orders.settle_lost_cancel(&internal_order_id, now)
+                    } else {
+                        self.orders.on_reply(rpc_id, reply, now).map_err(fatal)?
+                    };
+                    self.output.emit_all(events);
                 }
-            };
-            let unsettled = matches!(&reply, Reply::Error { code, .. }
-                if nonce_refusal(*code) || outcome_unknown(*code));
-            let now = now_timestamp_ns();
-            let events = if !unsettled {
-                self.orders.on_reply(rpc_id, reply, now)
-            } else if is_cancel {
-                Ok(self.orders.settle_lost_cancel(&internal_order_id, now))
-            } else {
-                let id = client_order_id_hex(&client_order_id);
-                let record = self.find_order(&id, deadline).await?;
-                self.orders
-                    .settle_lost_placement(&internal_order_id, record.as_ref(), now)
+                Unanswered::Placement {
+                    rpc_id,
+                    internal_order_id,
+                    client_order_id,
+                    signed_ms,
+                } => {
+                    self.sent_at.remove(&rpc_id);
+                    let now_ms = now_timestamp_ns() / 1_000_000;
+                    let admitted_for =
+                        (signed_ms + NONCE_ADMISSION.as_millis() as u64).saturating_sub(now_ms);
+                    let until = deadline.max(Instant::now() + Duration::from_millis(admitted_for));
+                    let id = client_order_id_hex(&client_order_id);
+                    let record = self.find_order(&id, until).await?;
+                    let events = self
+                        .orders
+                        .settle_lost_placement(
+                            &internal_order_id,
+                            record.as_ref(),
+                            now_timestamp_ns(),
+                        )
+                        .map_err(fatal)?;
+                    self.output.emit_all(events);
+                }
             }
-            .map_err(fatal)?;
-            self.output.emit_all(events);
         }
         Ok(())
     }

@@ -1,5 +1,5 @@
 use super::live::{AtlasLiveConfig, RecoveryLimits, spawn_live_venue_with};
-use super::orders::{AtlasOrders, CancelAction, OrdersFrame, Reply, reject_reason};
+use super::orders::{AtlasOrders, CancelAction, OrdersFrame, Reply, Unanswered, reject_reason};
 use super::signing::tests::{TEST_KEY, bytes};
 use super::signing::{InstructionKey, MAINNET_CHAIN_ID, nonce_millis};
 use super::tests::btc;
@@ -638,6 +638,149 @@ enum ToClient {
     Close,
 }
 
+/// A batch whose send fails part way: the write attempted may have reached
+/// the venue and is left for recovery, but the ones after it never went out
+/// and are refused as not sent, never resent.
+#[test]
+fn a_write_never_attempted_is_refused_not_left_for_recovery() {
+    let mut orders = orders();
+    orders
+        .submit(&ioc("o1", Side::Buy, 70_300.0, 0.5), NOW)
+        .unwrap();
+    orders
+        .submit(&ioc("o2", Side::Buy, 70_300.0, 0.5), NOW)
+        .unwrap();
+    let sends = orders.take_sends(NOW);
+    assert_eq!(sends.len(), 2);
+    let events = plain(orders.unsent(sends[1].id, NOW));
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Rejected { internal_order_id, reason: RejectReason::NotSent(_), .. }]
+            if internal_order_id.as_str() == "o2"
+    ));
+    let unanswered = orders.unanswered();
+    assert!(matches!(
+        unanswered.as_slice(),
+        [Unanswered::Placement { internal_order_id, .. }] if internal_order_id.as_str() == "o1"
+    ));
+}
+
+/// A placement whose answer was lost is never offered for a resend: only
+/// its client order ID and nonce time, to look it up by. A cancel is
+/// offered as its signed bytes.
+#[test]
+fn only_cancels_are_resent() {
+    let mut orders = orders();
+    let (_, order) = send_one(&mut orders, gtc("q1", Side::Buy, 70_000.0, 0.5));
+    assert_eq!(orders.cancel(&cancel("q1")), CancelAction::Queued);
+    let cancel_send = orders.take_sends(NOW).remove(0);
+    let unanswered = orders.unanswered();
+    assert!(matches!(
+        unanswered.as_slice(),
+        [
+            Unanswered::Placement { client_order_id, signed_ms, .. },
+            Unanswered::Cancel { envelope, .. },
+        ] if crate::evm::hex::hex_data(client_order_id) == order.client_order_id
+            && *signed_ms == NOW / 1_000_000
+            && cancel_send.text.contains(envelope.as_str())
+    ));
+}
+
+/// A report that ends an order without saying how much filled, or a fill
+/// without its trade ID, is fatal: never read as nothing filled, nor as one
+/// fill with every other ID-less fill.
+#[test]
+fn a_report_missing_its_quantity_or_trade_id_is_fatal() {
+    let mut orders = orders();
+    let (id, order) = send_one(&mut orders, gtc("q1", Side::Buy, 70_000.0, 0.5));
+    orders
+        .on_reply(
+            id,
+            Reply::Result(ack(&order.client_order_id, "0.5", "0", "0.5", 9)),
+            NOW,
+        )
+        .unwrap();
+    let mut stream = Stream::new();
+    let report = json!({"orderId": "perp:1:9", "clOrdId": order.client_order_id,
+                        "status": "expired", "remainingSize": "0"});
+    let error = orders
+        .on_orders_frame(&stream.order(report), NOW)
+        .unwrap_err();
+    assert!(error.message().contains("filledSize"), "{error}");
+
+    let mut nameless = fill("t1", &order.client_order_id, "buy", "0.1");
+    nameless.as_object_mut().unwrap().remove("tradeId");
+    let error = orders
+        .on_orders_frame(&stream.fill(nameless), NOW)
+        .unwrap_err();
+    assert!(error.message().contains("tradeId"), "{error}");
+    assert!(orders.has_open_orders());
+    assert_eq!(orders.position(), 0);
+}
+
+/// A report can trail the answer: an order the report ended at 0.1 filled
+/// still waits for the 0.3 its answer says, so neither fill is lost.
+#[test]
+fn the_most_any_source_says_filled_is_awaited() {
+    let mut orders = orders();
+    let (id, order) = send_one(&mut orders, ioc("o1", Side::Buy, 70_300.0, 0.5));
+    let cl = &order.client_order_id;
+    let mut stream = Stream::new();
+    let report = json!({"orderId": "perp:1:7", "clOrdId": cl, "status": "expired",
+                        "filledSize": "0.1", "remainingSize": "0"});
+    assert!(frame_events(&mut orders, stream.order(report)).is_empty());
+    let events = plain(
+        orders
+            .on_reply(id, Reply::Result(ack(cl, "0.5", "0.3", "0", 7)), NOW)
+            .unwrap(),
+    );
+    assert!(matches!(events.as_slice(), [OrderEvent::Accepted { .. }]));
+    let events = frame_events(&mut orders, stream.fill(fill("t1", cl, "buy", "0.1")));
+    assert!(matches!(events.as_slice(), [OrderEvent::Filled { .. }]));
+    assert!(orders.awaiting_fills());
+    let events = frame_events(&mut orders, stream.fill(fill("t2", cl, "buy", "0.2")));
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Filled { .. }, OrderEvent::Expired { .. }]
+    ));
+    assert_eq!(orders.position(), 30_000_000);
+}
+
+/// Fills count by trade ID: two fills with distinct IDs both count, a fill
+/// replayed after its order ended is skipped by its ID, and a new fill of
+/// an order that already ended here is fatal, not taken for a replay. So is
+/// a report saying it filled more than was counted.
+#[test]
+fn fills_count_by_trade_id() {
+    let mut orders = orders();
+    let (id, order) = send_one(&mut orders, ioc("o1", Side::Buy, 70_300.0, 0.5));
+    let cl = &order.client_order_id;
+    orders
+        .on_reply(id, Reply::Result(ack(cl, "0.5", "0.2", "0", 7)), NOW)
+        .unwrap();
+    let mut stream = Stream::new();
+    let events = frame_events(&mut orders, stream.fill(fill("t1", cl, "buy", "0.1")));
+    assert!(matches!(events.as_slice(), [OrderEvent::Filled { .. }]));
+    let events = frame_events(&mut orders, stream.fill(fill("t2", cl, "buy", "0.1")));
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Filled { .. }, OrderEvent::Expired { .. }]
+    ));
+    assert_eq!(orders.position(), 20_000_000);
+    assert!(frame_events(&mut orders, stream.fill(fill("t1", cl, "buy", "0.1"))).is_empty());
+    let report = json!({"orderId": "perp:1:7", "clOrdId": cl, "status": "expired",
+                        "filledSize": "0.2", "remainingSize": "0"});
+    assert!(frame_events(&mut orders, stream.order(report)).is_empty());
+    let more = json!({"orderId": "perp:1:7", "clOrdId": cl, "status": "expired",
+                      "filledSize": "0.3", "remainingSize": "0"});
+    assert!(orders.on_orders_frame(&stream.order(more), NOW).is_err());
+    let error = orders
+        .on_orders_frame(&stream.fill(fill("t3", cl, "buy", "0.1")), NOW)
+        .unwrap_err();
+    assert!(error.message().contains("ended here"), "{error}");
+    assert_eq!(orders.position(), 20_000_000);
+}
+
 /// A local stand-in for ATLAS's websockets: `/seq/ws` takes the handshake
 /// and hands each write to the test, which answers it; `/account/ws`
 /// answers the orders subscription and carries the frames the test sends.
@@ -1141,12 +1284,12 @@ fn an_unbound_key_stops_startup() {
     assert!(error.to_string().contains("not INCREASING"), "{error}");
 }
 
-/// A placement whose answer is lost with the connection is resent as the
-/// same bytes over HTTP. Refused for its nonce, it applied before: the
-/// venue's record of it settles it. The account stream resumes after the
-/// last report, and its replay brings the fill.
+/// A placement whose answer is lost with the connection is never resent,
+/// whatever a resend would have met (here a rate limit): it is looked up by
+/// its client order ID until the venue's record shows it. The account
+/// stream resumes after the last report, and its replay brings the fill.
 #[test]
-fn a_lost_answer_is_settled_from_the_resend_and_the_record() {
+fn a_lost_answer_is_settled_from_the_record_not_resent() {
     let sockets = MockSockets::start();
     let api = MockApi::start();
     let mut venue = spawn(live_config(&sockets, &api)).unwrap();
@@ -1160,13 +1303,18 @@ fn a_lost_answer_is_settled_from_the_resend_and_the_record() {
     let order = placed(&write);
     api.result(
         "/seq/tx",
-        json!({"jsonrpc": "2.0", "error": {"code": 21, "message": "Nonce stale"}}),
+        json!({"jsonrpc": "2.0", "error": {"code": -20001, "message": "Rate limited"}}),
     );
-    api.result(
+    // The account read trails the venue: the record shows on the third read.
+    api.results(
         "atlas.getOrderByClOrdId",
-        json!({"orderId": "perp:1:77", "seq": 77, "clOrdId": order.client_order_id,
-               "marketId": MARKET_ID, "status": "expired", "statusReason": "IOC_EXPIRED",
-               "size": "0.5", "filledSize": "0.2", "remainingSize": "0", "txId": "0xabc"}),
+        vec![
+            Value::Null,
+            Value::Null,
+            json!({"orderId": "perp:1:77", "seq": 77, "clOrdId": order.client_order_id,
+                   "marketId": MARKET_ID, "status": "expired", "statusReason": "IOC_EXPIRED",
+                   "size": "0.5", "filledSize": "0.2", "remainingSize": "0", "txId": "0xabc"}),
+        ],
     );
     api.result(
         "atlas.getPositions",
@@ -1177,8 +1325,6 @@ fn a_lost_answer_is_settled_from_the_resend_and_the_record() {
     let resubscribe = sockets.expect_subscribe();
     assert_eq!(resubscribe["params"]["afterReportNo"], "100");
     sockets.restart_stream();
-    let resent = api.expect("/seq/tx");
-    assert_eq!(resent.body["params"], write["params"]);
     sockets.push_fill(fill("t1", &order.client_order_id, "buy", "0.2"));
     let events = wait_for(&mut venue, |events| events.len() >= 3);
     assert!(matches!(
@@ -1190,6 +1336,48 @@ fn a_lost_answer_is_settled_from_the_resend_and_the_record() {
         ]
     ));
     assert!(venue.check_health().is_ok());
+    assert!(
+        api.try_expect("/seq/tx", Duration::from_millis(200))
+            .is_none()
+    );
+}
+
+/// A placement whose answer is lost and which the venue never records is
+/// refused as not sent once its nonce is too old to apply. It is never
+/// resent: if it never reached the venue, a resend would place it now, at a
+/// price chosen for then (here the resend would have filled).
+#[test]
+fn a_lost_placement_never_recorded_is_refused_not_resent() {
+    let sockets = MockSockets::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&sockets, &api)).unwrap();
+    sockets.expect_handshake();
+    venue.submit(ioc("o1", Side::Buy, 70_300.0, 0.5)).unwrap();
+    let write = sockets.expect_write();
+    let order = placed(&write);
+    api.result(
+        "/seq/tx",
+        json!({"jsonrpc": "2.0",
+               "result": ack(&order.client_order_id, "0.5", "0.5", "0", 78)}),
+    );
+    sockets.close_trading();
+    sockets.expect_subscribe();
+    sockets.restart_stream();
+    let events = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Rejected {
+            reason: RejectReason::NotSent(_),
+            ..
+        }]
+    ));
+    api.expect("atlas.getOrderByClOrdId");
+    api.expect("atlas.getPositions");
+    assert!(venue.check_health().is_ok());
+    assert!(
+        api.try_expect("/seq/tx", Duration::from_millis(200))
+            .is_none()
+    );
 }
 
 /// After a reconnect, a position the fills do not explain is fatal.

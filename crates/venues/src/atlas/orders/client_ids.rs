@@ -13,6 +13,7 @@ const TAG: &[u8; 4] = b"MNTE";
 #[derive(Clone, Debug)]
 pub(crate) struct ClientOrderIds {
     prefix: [u8; 8],
+    start: u64,
     next: u64,
 }
 
@@ -23,6 +24,7 @@ impl ClientOrderIds {
         prefix[4] = channel;
         Self {
             prefix,
+            start,
             next: start,
         }
     }
@@ -38,6 +40,12 @@ impl ClientOrderIds {
     /// Whether this writer issued `id`, by its tag and channel.
     pub(crate) fn is_ours(&self, id: &ClientOrderId) -> bool {
         id[..8] == self.prefix
+    }
+
+    /// Whether this session issued `id`, not an earlier one on the channel.
+    pub(crate) fn issued_here(&self, id: &ClientOrderId) -> bool {
+        let counter = u64::from_be_bytes(id[8..].try_into().expect("16-byte ID"));
+        self.is_ours(id) && (self.start..self.next).contains(&counter)
     }
 }
 

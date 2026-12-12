@@ -110,7 +110,6 @@ pub(crate) fn pack_nonce(unix_ms: u64, seq: u16, channel: u8) -> u64 {
 }
 
 /// The millisecond an increasing nonce names.
-#[cfg(test)]
 pub(crate) fn nonce_millis(nonce: u64) -> u64 {
     nonce >> NONCE_MILLIS_SHIFT
 }
