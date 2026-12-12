@@ -9,7 +9,8 @@ it, so the choice is always explicit and local to the host.
 
 Every recorder resolves its own market definitions, so each lists the
 venue's native IDs and names the market itself: Hyperliquid takes
-``{"coin": "xyz:ANT"}``, Lighter ``{"market_index": 91}``, Kuru, KURU2, and
+``{"coin": "xyz:ANT"}``, Lighter ``{"market_index": 91}``, ATLAS
+``{"market_id": 4294967297}``, Kuru, KURU2, and
 Crystal ``{"market_address": "0x..."}``, Perpl ``{"market_id": 10}``,
 Uniswap v3 ``{"chain_id": 143, "pool_address": "0x..."}``, Uniswap v4 the
 pool ID and the key it hashes from (``chain_id``, ``pool_id``, ``currency0``,
@@ -49,6 +50,7 @@ NATIVE_ID_RECORDERS: dict[str, dict[str, type]] = {
     "upbit_recorder": {"market": str},
     "extended_recorder": {"market": str},
     "lighter_recorder": {"market_index": int},
+    "atlas_recorder": {"market_id": int},
     "travix_recorder": {"symbol": str},
     "databento_recorder": {"raw_symbol": str},
     "pyth_recorder": {"pyth_lazer_id": int},

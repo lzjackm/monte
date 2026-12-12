@@ -56,7 +56,10 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
             .as_str()
             .split_once('.')
             .is_some_and(|(_, symbol)| is_perp_symbol(symbol)),
+        // ATLAS stamps frames with its own time, not yet checked against
+        // recorded fills.
         SourceExchange::AftermathPerps
+        | SourceExchange::Atlas
         | SourceExchange::Cdc
         | SourceExchange::Coinbase
         | SourceExchange::Extended

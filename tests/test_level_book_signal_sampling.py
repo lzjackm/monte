@@ -1,6 +1,6 @@
 """Sample the level books the centralized-exchange replay parsers build.
 
-Binance, Bybit, OKX, Coinbase, Lighter and Kraken archive absolute level changes, and
+ATLAS, Binance, Bybit, OKX, Coinbase, Lighter and Kraken archive absolute level changes, and
 replay passes them on as the live stream does, for the feed to build the book
 from. These fixtures pin that book below the top level, the BBO changes
 BookSampler's quantity mode samples on, including those a trade makes by
@@ -84,6 +84,14 @@ CASES = [
         'lighter_mon_level_book_2026-06-23_143615_143809',
         'LIGHTER.MONUSDCP',
         '2026-06-23T14:36:09 GMT', '2026-06-23T14:36:15 GMT', '2026-06-23T14:38:09 GMT',
+    ),
+    # ATLAS snapshots its book on subscribe (22:42:43) and then sends
+    # absolute level changes, each naming the message before it. The
+    # recording crosses the 22:45 segment boundary.
+    (
+        'atlas_btcusdtp_level_book_2026-12-09_224250_224810',
+        'ATLAS.BTCUSDTP',
+        '2026-12-09T22:42:43 GMT', '2026-12-09T22:42:50 GMT', '2026-12-09T22:48:10 GMT',
     ),
     # Upbit sends a full top-30 orderbook snapshot on every book message and
     # real-time trades with aggressor side; replay seeds from the newest

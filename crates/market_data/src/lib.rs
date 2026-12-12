@@ -7,6 +7,7 @@
 
 pub mod aftermath_perps;
 pub mod archive_lock;
+pub mod atlas;
 mod avro_decode;
 pub mod avro_files;
 mod background_avro_writer;

@@ -1,4 +1,5 @@
 pub mod aftermath_perps;
+pub mod atlas;
 pub mod binance;
 pub mod bitget;
 pub mod bybit;

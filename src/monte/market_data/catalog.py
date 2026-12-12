@@ -229,6 +229,7 @@ MARKET_DIR_LAYOUTS: dict[str, tuple[frozenset[str], int, int]] = {
     "okx": (frozenset({"events"}), 2, 4),
     "extended": (frozenset({"events"}), 2, 4),
     "lighter": (frozenset({"events"}), 2, 4),
+    "atlas": (frozenset({"events"}), 2, 4),
 }
 
 

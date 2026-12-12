@@ -57,6 +57,7 @@ DEFAULT_PASSWORD_LENGTH = 32
 # Maps every non-Databento recorder binary to the lowercase venue token it
 # publishes under `md.<venue>.>` (see `crates/venues/src/`).
 RECORDER_NATS_VENUES: dict[str, str] = {
+    "atlas_recorder": "atlas",
     "binance_recorder": "binance",
     "bitget_recorder": "bitget",
     "bybit_recorder": "bybit",

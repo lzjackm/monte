@@ -29,7 +29,8 @@ struct MetadataFile {
 /// (Binance COIN-M and delivery contracts, Bybit inverse and dated futures),
 /// whose sizes are contracts. Coinbase and Kraken record only spot products
 /// (Kraken's resolver refuses a pair whose `lot` is not `unit`), Lighter's
-/// resolver refuses a market whose size `multiplier` is not 1, HelloTrade's
+/// resolver refuses a market whose size `multiplier` is not 1, and so does
+/// ATLAS's, HelloTrade's
 /// refuses an instrument carrying a contract size, and Databento's records
 /// only US equity datasets, which size in shares. KURU1, KURU2, and Crystal
 /// decode a size by the base token's own precision (`size_precision`, a
@@ -37,6 +38,7 @@ struct MetadataFile {
 /// which count the asset.
 const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::aftermath_perps::definition::VENUE,
+    monte_venues::atlas::VENUE,
     monte_venues::hyperliquid::VENUE,
     monte_venues::binance::VENUE,
     monte_venues::bitget::VENUE,

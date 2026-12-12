@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceExchange {
     AftermathPerps,
+    /// ATLAS: absolute level changes from its `order_book` stream after a
+    /// snapshot on subscribe, and trades.
+    Atlas,
     Binance,
     Bitget,
     Bybit,
@@ -60,6 +63,7 @@ impl SourceExchange {
     pub fn from_instrument(instrument: &InstrumentId) -> Self {
         match instrument.as_str().split_once('.') {
             Some(("AFPERPS", _)) => Self::AftermathPerps,
+            Some(("ATLAS", _)) => Self::Atlas,
             Some(("BINANCE", _)) => Self::Binance,
             Some(("BITGET", _)) => Self::Bitget,
             Some(("BYBIT", _)) => Self::Bybit,
@@ -103,7 +107,8 @@ impl SourceExchange {
             | Self::Crystal
             | Self::Univ3
             | Self::Univ4 => true,
-            Self::Binance
+            Self::Atlas
+            | Self::Binance
             | Self::Bitget
             | Self::Bybit
             | Self::Cdc
@@ -136,7 +141,8 @@ impl SourceExchange {
             | Self::Perpl
             | Self::Crystal
             | Self::DatabentoMbo(_) => true,
-            Self::Binance
+            Self::Atlas
+            | Self::Binance
             | Self::Bitget
             | Self::Bybit
             | Self::Cdc
@@ -170,7 +176,8 @@ impl SourceExchange {
     /// but `MIN_RETAINED_LEVELS` never cuts it, so it does nothing there.
     pub fn caps_book_depth(&self) -> bool {
         match self {
-            Self::Binance
+            Self::Atlas
+            | Self::Binance
             | Self::Bitget
             | Self::Bybit
             | Self::Cdc
@@ -253,8 +260,10 @@ impl SourceExchange {
             | Self::Univ4
             | Self::Upbit
             | Self::DatabentoMbo(_) => true,
+            // ATLAS, like Lighter, snapshots only on subscribe.
+            Self::Atlas | Self::Bybit | Self::Coinbase | Self::Lighter | Self::Okx => false,
             // An unknown venue keeps the seeding it had before it was named.
-            Self::Bybit | Self::Coinbase | Self::Lighter | Self::Okx | Self::Other(_) => false,
+            Self::Other(_) => false,
         }
     }
 
@@ -274,7 +283,9 @@ impl SourceExchange {
             | Self::Kraken
             | Self::Lighter
             | Self::Okx => true,
+            // Not measured yet for ATLAS.
             Self::AftermathPerps
+            | Self::Atlas
             | Self::Coinbase
             | Self::Extended
             | Self::Gate

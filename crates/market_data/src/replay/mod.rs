@@ -4,6 +4,7 @@
 //! Signal sampling and historical strategy simulations should use this shared path
 //! so exchange parsing and book reconstruction stay consistent.
 
+mod atlas;
 mod binance;
 pub(crate) mod binance_book;
 mod bitget;
@@ -61,6 +62,7 @@ use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate, SourceExchange};
 use monte_feed::BlockchainAttrs;
 use anyhow::{Result, anyhow, bail};
+use atlas::AtlasHistoricalSource;
 use binance::BinanceHistoricalSource;
 use bitget::BitgetHistoricalSource;
 use bybit::BybitHistoricalSource;
@@ -500,6 +502,7 @@ impl HistoricalMarketDataReader {
         let packets = match exchange {
             "KURU1" => load!(KuruHistoricalSource),
             "EXTENDED" => load!(ExtendedHistoricalSource),
+            "ATLAS" => load!(AtlasHistoricalSource),
             "LIGHTER" => load!(LighterHistoricalSource),
             "HELLOTRADE" => load!(HelloTradeHistoricalSource),
             "TRAVIX" => TravixHistoricalSource.load_packets(

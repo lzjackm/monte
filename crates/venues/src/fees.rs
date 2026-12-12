@@ -10,7 +10,7 @@
 //! A venue with no fee confirmed has no default, so a simulation must give one.
 
 use crate::{
-    binance, bitget, bybit, cdc, coinbase, crystal, extended, gate, hellotrade, hyperliquid,
+    atlas, binance, bitget, bybit, cdc, coinbase, crystal, extended, gate, hellotrade, hyperliquid,
     kraken, kucoin, kuru, kuru2, lighter, okx, perpl, polymarket, travix, univ3, univ4,
 };
 use monte_execution::FeeBps;
@@ -70,6 +70,11 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // Kraken Pro tier 1, from 2026-07-09
         // (blog.kraken.com/product/pro/new-kraken-pro-fee-tiers).
         kraken::VENUE => bps(40.0, 80.0),
+        // Perp tier 0 (under 2.5M USD over 14 days) and spot tier 0, before
+        // any ZRO staking discount or market discount
+        // (docs.atlas.layerzero.network, Fees: Trading fees), 2026-12.
+        atlas::VENUE if perp => bps(1.5, 4.5),
+        atlas::VENUE => bps(4.0, 7.0),
         hyperliquid::VENUE => hyperliquid_fees(symbol, perp),
         // Default to Premium (no LIT staked); Standard and Plus are selected
         // via simulator `account_type` (see LIGHTER_*_FEE_BPS above).
@@ -148,6 +153,8 @@ mod tests {
     #[test]
     fn spot_and_perps_pay_their_own_venue_s_fees() {
         for (instrument, expected) in [
+            ("ATLAS.BTCUSDTP", (1.5, 4.5)),
+            ("ATLAS.ZROUSDT", (4.0, 7.0)),
             ("BINANCE.BTCUSDT", (10.0, 10.0)),
             ("BINANCE.BTCUSDTP", (2.0, 5.0)),
             ("BINANCE.BTCGBP", (10.0, 10.0)),
