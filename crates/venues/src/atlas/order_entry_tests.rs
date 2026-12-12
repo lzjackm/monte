@@ -378,7 +378,6 @@ fn refusals_map_to_reasons() {
         (-10022, RejectKind::LocalCheck, "invalid_order"),
         (61, RejectKind::Unexpected, "venue_error"),
         (21, RejectKind::Unexpected, "venue_error"),
-        (12345, RejectKind::Unexpected, "venue_error"),
     ];
     for (code, kind, name) in cases {
         let reason = reject_reason(code, "text");
@@ -425,6 +424,41 @@ fn an_unknown_outcome_is_not_a_refusal() {
         )
         .unwrap_err();
     assert!(error.message().contains("outcome unknown"), "{error}");
+}
+
+/// Only the codes the venue documents as refusals settle a placement as
+/// rejected. Any other code, one it has added since or a missing one, may
+/// have applied, so it goes through the venue's record like a timeout.
+#[test]
+fn an_unrecognised_error_code_leaves_the_outcome_unknown() {
+    for code in [12345, -32000, 0, 2, 999, -10012] {
+        assert!(super::orders::outcome_unknown(code), "{code}");
+        let mut orders = orders();
+        let (id, _) = send_one(&mut orders, ioc("o1", Side::Buy, 70_300.0, 0.5));
+        let error = orders
+            .on_reply(
+                id,
+                Reply::Error {
+                    code,
+                    message: "something new".to_owned(),
+                },
+                NOW,
+            )
+            .unwrap_err();
+        assert!(
+            error.message().contains("outcome unknown"),
+            "{code}: {error}"
+        );
+        assert!(orders.has_open_orders(), "{code}");
+    }
+    for code in [-10010, -10011, -32603, -20003] {
+        assert!(super::orders::outcome_unknown(code), "{code}");
+    }
+    for code in [
+        40, 55, 176, 42, 43, 44, 59, 65, -20001, -20015, 33, -10022, 61, 21, 290, -32602, -10013,
+    ] {
+        assert!(!super::orders::outcome_unknown(code), "{code}");
+    }
 }
 
 #[test]

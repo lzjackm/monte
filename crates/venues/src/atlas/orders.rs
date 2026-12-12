@@ -15,8 +15,10 @@
 //! `Filled` once per fill, then `Expired` for any remainder. Fills that
 //! arrive before the answer wait for it, so `Accepted` always comes first.
 //!
-//! A refusal is a JSON-RPC error, mapped to a [`RejectReason`] by its code
-//! ([`reject_reason`]). A cancel names the order by its client order ID, so
+//! A refusal is a JSON-RPC error with a code the venue documents as one,
+//! mapped to a [`RejectReason`] ([`reject_reason`]). Any other error code
+//! leaves the write's outcome unknown ([`outcome_unknown`]), settled from the
+//! venue's record of it. A cancel names the order by its client order ID, so
 //! it can go out before the placement's answer.
 //!
 //! A report that leaves out how much filled, or a fill without its trade ID,
@@ -168,8 +170,35 @@ impl Reply {
 }
 
 /// Codes after which a write's outcome is unknown: it may have applied.
+/// That is every code the venue does not document as a definite refusal
+/// ([`known_refusal`]): `-10010`, `-10011`, `-32603` and `-20003` by name,
+/// and any code it has not told us about, which the venue spec says to
+/// treat the same way. A missing or non-integer code reads as 0, so it is
+/// unknown too.
 pub(crate) fn outcome_unknown(code: i64) -> bool {
-    matches!(code, -10010 | -10011 | -32603 | -20003)
+    !known_refusal(code)
+}
+
+/// The codes the venue documents as refusing a write with nothing applied:
+/// refused (fix and re-sign), nonce refusals, not submitted (retry after a
+/// wait), market closed, and the gateway's own refusals.
+fn known_refusal(code: i64) -> bool {
+    matches!(
+        code,
+        // Refused: fix and re-sign with the same nonce.
+        -32602 | -20009 | -10003 | 1 | 18 | 24 | 28 | 30 | 32 | 33 | 34 | 38 | 40 | 42 | 43
+            | 44 | 45 | 46 | 47 | 49 | 50 | 55 | 59 | 60 | 61 | 62 | 176 | 203 | 218 | 219
+            | 246 | 288 | 318 | 326 | 328 | 329
+            // Nonce: malformed, stale, too old, too far ahead, not next.
+            | 20 | 21 | 22 | 23 | 290
+            // Not submitted: retry after a wait.
+            | -10006 | -10007 | -10008 | -10009 | -20001 | -20015 | 65 | -11018 | -11030
+            | -11031 | -11049 | -11195 | 227
+            // Market closed.
+            | -10022
+            // Gateway: unsupported, disabled, duplicate id, handshake.
+            | -10013 | -10015 | -10017 | -10018 | -10019
+    )
 }
 
 /// The reason a placement or cancel refused with `code` gives the strategy.
