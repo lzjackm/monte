@@ -81,6 +81,30 @@ pub fn claim_travix_account(account: &str) -> Result<(), RuntimeBuildError> {
     })
 }
 
+/// Claim nonce channel `channel` of ATLAS instruction key `key` for this
+/// process until it exits: a channel's nonces are one writer's.
+pub fn claim_atlas_key_channel(key: &str, channel: u8) -> Result<(), RuntimeBuildError> {
+    let key = key.to_ascii_lowercase();
+    claim_named(&format!("atlas-{key}-channel-{channel}"), |holder| {
+        format!(
+            "ATLAS key {key} channel {channel} is already trading under {holder}. Each \
+             strategy on one key needs its own nonce_channel."
+        )
+    })
+}
+
+/// Claim market `market_id` of ATLAS account `account` for this process
+/// until it exits: the position there is one strategy's.
+pub fn claim_atlas_account_market(account: &str, market_id: u64) -> Result<(), RuntimeBuildError> {
+    let account = account.to_ascii_lowercase();
+    claim_named(&format!("atlas-{account}-market-{market_id}"), |holder| {
+        format!(
+            "ATLAS account {account} already trades market {market_id} under {holder}. Each \
+             strategy needs its own account or market."
+        )
+    })
+}
+
 /// Claim Lighter API key `api_key_index` of account `account_index` for this
 /// process until it exits: its transaction nonces are one sender's.
 pub fn claim_lighter_api_key(

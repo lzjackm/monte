@@ -1847,6 +1847,79 @@ fn lighter_venue_names_its_market_account_and_key() {
     );
 }
 
+/// The valid runtime JSON trading ATLAS instead of Kuru, with `venue` as
+/// the body of the venue object.
+fn atlas_runtime_json(venue: &str) -> String {
+    valid_runtime_json()
+        .replace(
+            DEFAULT_VENUE,
+            &format!("\"venue\": {{\n    \"type\": \"Atlas\",\n{venue}\n  }}"),
+        )
+        .replace("KURU2.MONUSDC", "ATLAS.BTCUSDTP")
+}
+
+const ATLAS_VENUE: &str = r#"    "instrument": "ATLAS.BTCUSDTP",
+    "tick_size": 1,
+    "market_id": 4294967297,
+    "account": "0x1111111111111111111111111111111111111111",
+    "nonce_channel": 1,
+    "private_key_env": "ATLAS_KEY",
+    "max_order_quote_notional": 2000"#;
+
+#[test]
+fn parses_atlas_venue() {
+    let config = RuntimeConfig::from_json(&atlas_runtime_json(ATLAS_VENUE)).unwrap();
+    assert_eq!(config.venues[0].venue_type(), "Atlas");
+    assert_eq!(
+        config.venues[0].instrument(),
+        Some(&InstrumentId::from("ATLAS.BTCUSDTP"))
+    );
+    assert_eq!(config.venues[0].tick_size(), Some(1.0));
+    assert_eq!(config.venues[0].target_base_quantity(), None);
+    assert_eq!(config.venues[0].key_use(), KeyUse::Unshared);
+    assert_eq!(config.venues[0].private_key_env(), "ATLAS_KEY");
+    let venue = config.venues[0].as_atlas().unwrap();
+    assert_eq!(venue.market_id, Some(4294967297));
+    assert_eq!(venue.nonce_channel, Some(1));
+    assert_eq!(venue.api_url, None);
+}
+
+#[test]
+fn atlas_venue_names_its_market_and_account() {
+    for (venue, expected) in [
+        (
+            ATLAS_VENUE.replace("    \"market_id\": 4294967297,\n", ""),
+            "venue.market_id: missing integer field",
+        ),
+        (
+            ATLAS_VENUE.replace("4294967297", "1"),
+            "venue.market_id: must be a perp's marketId",
+        ),
+        (
+            ATLAS_VENUE.replace("0x1111111111111111111111111111111111111111", "0x1234"),
+            "venue.account: must be an address",
+        ),
+        (
+            ATLAS_VENUE.replace("\"nonce_channel\": 1", "\"nonce_channel\": 4"),
+            "venue.nonce_channel: must be from 0 to 3",
+        ),
+        (
+            ATLAS_VENUE.replace("ATLAS.BTCUSDTP", "OTHER.BTCUSDTP"),
+            "venue.instrument: Atlas instruments start with ATLAS.",
+        ),
+    ] {
+        assert_validation_message_contains(
+            RuntimeConfig::from_json(&atlas_runtime_json(&venue)),
+            expected,
+        );
+    }
+    let venue = format!("{ATLAS_VENUE},\n    \"taker_fee_bps\": 4.5");
+    assert_json_error_contains(
+        RuntimeConfig::from_json(&atlas_runtime_json(&venue)),
+        "venue.taker_fee_bps: Atlas fills report their own fee, so it is not configurable",
+    );
+}
+
 fn extended_runtime_json(instrument: &str, venue: &str) -> String {
     valid_runtime_json()
         .replace(

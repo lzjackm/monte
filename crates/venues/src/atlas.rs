@@ -11,6 +11,19 @@
 //!
 //! A test pins every mainnet market's name.
 
+pub(crate) mod balances;
+pub mod bind;
+mod live;
+#[cfg(test)]
+mod order_entry_tests;
+mod orders;
+pub(crate) mod signing;
+mod typed;
+mod units;
+
+pub use live::{AtlasLiveConfig, connect_atlas_live_venue};
+pub use signing::{InstructionKeyScope, MAINNET_CHAIN_ID, NonceMode};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

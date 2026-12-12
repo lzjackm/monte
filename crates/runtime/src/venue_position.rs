@@ -7,7 +7,7 @@
 //! startup cancels have left nothing resting, so no fill can move it before
 //! the first quote, and the strategy starts from it:
 //!
-//! - a perpetual (Perpl, HelloTrade, Hyperliquid, Lighter) from the account's
+//! - a perpetual (Perpl, HelloTrade, Hyperliquid, Lighter, ATLAS) from the account's
 //!   position;
 //! - a spot venue (KURU2, Crystal) from its base balance minus the venue's
 //!   `target_base_quantity`, the balance it holds when flat. A fill moves the
@@ -29,6 +29,7 @@ pub fn venue_starting_positions(
 ) -> Result<BTreeMap<InstrumentId, f64>, String> {
     let read = match config {
         VenueConfig::AftermathPerps(_)
+        | VenueConfig::Atlas(_)
         | VenueConfig::Perpl(_)
         | VenueConfig::HelloTrade(_)
         | VenueConfig::Hyperliquid(_)
@@ -102,6 +103,10 @@ pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     }
     if let VenueConfig::Extended(venue) = config {
         return crate::extended::extended_account_label(venue);
+    }
+    if let VenueConfig::Atlas(venue) = config {
+        strategy_key::from_env_named(config.private_key_env())?;
+        return crate::atlas::atlas_account(venue);
     }
     if let VenueConfig::Polymarket(venue) = config {
         return crate::polymarket::polymarket_account_address(venue, config.private_key_env());

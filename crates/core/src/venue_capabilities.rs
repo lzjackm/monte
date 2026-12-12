@@ -216,6 +216,19 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             fills_report_fees: true,
             cancel_all: true,
         },
+        // Orders are named by client order ID (`clientOrderId`, 16 bytes),
+        // assigned before sending; `cancelOrder` takes it as its target, so an
+        // order can be cancelled before its answer (ATLAS API docs, Trading).
+        // The adapter sends no modify: `replaceOrder` always rests a GTC
+        // order and loses queue priority, which a taker does not need.
+        // Resting orders need not be post-only. Each fill report on
+        // `stream.orders` carries its fee. No cancel-all: `cancelAllOrders`
+        // takes every order the account rests on the market, other writers'
+        // too, so shutdown cancels each order by client order ID.
+        "ATLAS" => VenueCapabilities {
+            modify: ModifySupport::Unsupported,
+            ..NO_ADAPTER
+        },
         // Orders are named by client order index, assigned before sending;
         // cancels take it (docs.lighter.xyz, Signing Transactions: "Cancel
         // and modify accept either your client_order_index or the
@@ -465,6 +478,16 @@ mod tests {
                 ModifySupport::Supported,
                 false,
                 ModifyPipelining::Unordered,
+                false,
+                true,
+                false,
+            ),
+            (
+                "ATLAS",
+                true,
+                ModifySupport::Unsupported,
+                true,
+                ModifyPipelining::None,
                 false,
                 true,
                 false,

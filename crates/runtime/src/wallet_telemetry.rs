@@ -106,6 +106,7 @@ impl WalletMonitor {
             VenueConfig::Hyperliquid(v) => v.instrument.clone(),
             VenueConfig::Kraken(v) => v.instrument.clone(),
             VenueConfig::Lighter(v) => v.instrument.clone(),
+            VenueConfig::Atlas(v) => v.instrument.clone(),
             VenueConfig::Okx(v) => v.instrument.clone(),
             VenueConfig::Binance(v) => v.instrument.clone(),
             VenueConfig::Bybit(v) => v.instrument.clone(),
@@ -328,6 +329,15 @@ pub(crate) fn balance_reader(
                 is_perp,
             })
         }
+        VenueConfig::Atlas(v) => BalanceSource::Atlas {
+            api_url: crate::atlas::atlas_api_url(v).into(),
+            market_id: v.market_id.ok_or("Missing ATLAS market")?,
+            instrument: v
+                .instrument
+                .as_ref()
+                .map(|instrument| instrument.to_string())
+                .ok_or("Missing instrument")?,
+        },
         VenueConfig::Lighter(v) => BalanceSource::Lighter {
             rest_url: crate::lighter::lighter_network(v).rest_url.into(),
             market_index: v.market_index.ok_or("Missing Lighter market")?,
@@ -452,7 +462,8 @@ pub(crate) fn balance_reader(
         Some(fees::rpc_url_for_chain_from_env(clmm.chain_id()).map_err(|e| e.to_string())?)
     } else if matches!(
         source,
-        BalanceSource::HelloTrade { .. }
+        BalanceSource::Atlas { .. }
+            | BalanceSource::HelloTrade { .. }
             | BalanceSource::Hyperliquid { .. }
             | BalanceSource::Extended(_)
             | BalanceSource::Kraken { .. }

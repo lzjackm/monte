@@ -11,8 +11,8 @@ pub enum KeyUse {
     /// the trading wallet, and sends no transaction: KURU2 through Relay. Its
     /// account nonce never moves.
     RelayIntents,
-    /// Signs for an off-chain or non-EVM venue (AftermathPerps, Extended,
-    /// HelloTrade, Hyperliquid, Lighter, Travix), whose signing nonces are not
+    /// Signs for an off-chain or non-EVM venue (AftermathPerps, Atlas,
+    /// Extended, HelloTrade, Hyperliquid, Lighter, Travix), whose signing nonces are not
     /// checked against the others; it shares its key with nothing.
     Unshared,
 }

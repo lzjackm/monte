@@ -63,7 +63,7 @@ impl EvmLocalSigner {
     }
 
     /// The `y` parity and the 64-byte `r ‖ s` of a signature over `digest`.
-    fn sign(&self, digest: &[u8; 32]) -> (u8, [u8; 64]) {
+    pub(crate) fn sign(&self, digest: &[u8; 32]) -> (u8, [u8; 64]) {
         let (recovery_id, signature) = SECP256K1
             .sign_ecdsa_recoverable(Message::from_digest(*digest), &self.secret_key)
             .serialize_compact();

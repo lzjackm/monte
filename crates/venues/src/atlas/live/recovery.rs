@@ -1,0 +1,209 @@
+//! Recovering a lost connection, an answer that never came, or fills that
+//! did not arrive, without stopping the strategy.
+//!
+//! 1. Reconnect both sockets: the account stream resubscribes after the last
+//!    report applied (`afterReportNo`), so the venue replays every order and
+//!    fill report missed, once and in order; the trading socket handshakes
+//!    again.
+//! 2. Settle every write whose answer was lost by resending its identical
+//!    bytes over HTTP (`/seq/tx`). The venue applies a transaction once: a
+//!    resend of one that applied is refused for its nonce, never placed
+//!    twice. A placement refused for its nonce (or with an outcome still
+//!    unknown) is then looked up by its client order ID: found, it was
+//!    placed; never found within the settle limit, it never ran.
+//! 3. Wait for the fills every ended order still expects, from the replay.
+//! 4. Check that the account's position is what the fills add up to. A
+//!    mismatch means something was missed, and is fatal.
+//!
+//! While recovering, the strategy's requests are refused as not sent.
+
+use super::super::orders::{Reply, client_order_id_hex, outcome_unknown};
+use super::{Session, VENUE, open_account_stream, open_trading_socket};
+use crate::live_session::{
+    Interrupt, SessionEnd, drain_commands_during_recovery, fatal, position_confirmed,
+    retry_until_or_shutdown, wait_poll_commands,
+};
+use crate::worker::now_timestamp_ns;
+use futures_util::StreamExt;
+use monte_execution::ExecutionError;
+use tokio::time::Instant;
+
+/// Nonce refusals: the transaction did not apply now, but one with its
+/// nonce, or a later one, may have.
+fn nonce_refusal(code: i64) -> bool {
+    matches!(code, 20..=23 | 290)
+}
+
+impl Session {
+    pub(super) async fn recover(&mut self, reason: String) -> Result<(), SessionEnd> {
+        eprintln!("ATLAS connection lost ({reason}); reconnecting");
+        let started = Instant::now();
+        if drain_commands_during_recovery(&mut self.commands, &self.output, VENUE) {
+            return Err(SessionEnd::Shutdown);
+        }
+        let deadline = started + self.limits.reconnect;
+        let account = self.rest.account.clone();
+        let reconnect_failed = |error| {
+            fatal(ExecutionError::new(format!(
+                "ATLAS could not reconnect: {error}"
+            )))
+        };
+        self.account_socket = retry_until_or_shutdown(
+            deadline,
+            "ATLAS account stream",
+            &mut self.commands,
+            &self.output,
+            VENUE,
+            async || open_account_stream(&self.websocket_url, &mut self.orders, &account).await,
+        )
+        .await
+        .ok_or(SessionEnd::Shutdown)?
+        .map_err(reconnect_failed)?;
+        self.trading_socket = retry_until_or_shutdown(
+            deadline,
+            "ATLAS trading socket",
+            &mut self.commands,
+            &self.output,
+            VENUE,
+            async || open_trading_socket(&self.websocket_url, &self.orders).await,
+        )
+        .await
+        .ok_or(SessionEnd::Shutdown)?
+        .map_err(reconnect_failed)?;
+        self.account_heard = Instant::now();
+        self.trading_heard = Instant::now();
+        let settle_deadline = Instant::now() + self.limits.settle;
+        self.settle_unanswered(settle_deadline).await?;
+        self.await_fills(settle_deadline).await?;
+        self.confirm_position(settle_deadline).await?;
+        if drain_commands_during_recovery(&mut self.commands, &self.output, VENUE) {
+            return Err(SessionEnd::Shutdown);
+        }
+        self.awaiting_fills_since = None;
+        eprintln!(
+            "ATLAS reconnected after {:.1}s; position {}",
+            started.elapsed().as_secs_f64(),
+            self.orders.position_text(self.orders.position())
+        );
+        Ok(())
+    }
+
+    /// Wait one poll, refusing requests meanwhile; the strategy dropping the
+    /// venue ends recovery.
+    async fn wait_poll(&mut self) -> Result<(), SessionEnd> {
+        wait_poll_commands(self.limits.poll, &mut self.commands, &self.output, VENUE)
+            .await
+            .map_err(|interrupt| match interrupt {
+                Interrupt::Shutdown => SessionEnd::Shutdown,
+                Interrupt::Lost(reason) => SessionEnd::Disconnected(reason),
+                Interrupt::Failed(error) => fatal(error),
+            })
+    }
+
+    /// Resend each write whose answer was lost, and settle it from the
+    /// answer or the venue's record.
+    async fn settle_unanswered(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
+        for (rpc_id, internal_order_id, is_cancel, client_order_id, envelope) in
+            self.orders.unanswered()
+        {
+            self.sent_at.remove(&rpc_id);
+            let reply = match self.rest.send_tx(&envelope).await {
+                Ok(reply) => reply,
+                Err(error) => {
+                    eprintln!("ATLAS resend of {internal_order_id} failed: {error}");
+                    Reply::Error {
+                        code: -10011,
+                        message: error,
+                    }
+                }
+            };
+            let unsettled = matches!(&reply, Reply::Error { code, .. }
+                if nonce_refusal(*code) || outcome_unknown(*code));
+            let now = now_timestamp_ns();
+            let events = if !unsettled {
+                self.orders.on_reply(rpc_id, reply, now)
+            } else if is_cancel {
+                Ok(self.orders.settle_lost_cancel(&internal_order_id, now))
+            } else {
+                let id = client_order_id_hex(&client_order_id);
+                let record = self.find_order(&id, deadline).await?;
+                self.orders
+                    .settle_lost_placement(&internal_order_id, record.as_ref(), now)
+            }
+            .map_err(fatal)?;
+            self.output.emit_all(events);
+        }
+        Ok(())
+    }
+
+    /// The venue's record of the order placed under `id`, read until it
+    /// shows or `deadline` passes: the account read can trail the venue.
+    async fn find_order(
+        &mut self,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<Option<serde_json::Value>, SessionEnd> {
+        loop {
+            match self.rest.order_by_client_order_id(id).await {
+                Ok(Some(order)) => return Ok(Some(order)),
+                Ok(None) if Instant::now() >= deadline => return Ok(None),
+                Err(error) if Instant::now() >= deadline => {
+                    return Err(fatal(ExecutionError::new(format!(
+                        "ATLAS could not read order {id}: {error}"
+                    ))));
+                }
+                _ => self.wait_poll().await?,
+            }
+        }
+    }
+
+    /// Apply the replayed reports until no ended order waits for fills.
+    async fn await_fills(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
+        while self.orders.awaiting_fills() {
+            let frame = tokio::select! {
+                frame = self.account_socket.next() => frame,
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(fatal(ExecutionError::new(
+                        "ATLAS fills an order's ending promised never arrived",
+                    )));
+                }
+            };
+            match self.on_account_frame(frame).await {
+                Ok(()) => {}
+                Err(SessionEnd::Disconnected(reason)) => {
+                    return Err(fatal(ExecutionError::new(format!(
+                        "ATLAS account stream lost again while recovering: {reason}"
+                    ))));
+                }
+                Err(end) => return Err(end),
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the position the fills add up to against the account's.
+    async fn confirm_position(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
+        let market_id = self.orders.units().market_id;
+        loop {
+            let read = self
+                .rest
+                .position(market_id)
+                .await
+                .and_then(|text| self.orders.units().reported_quantity(&text));
+            let past = Instant::now() >= deadline;
+            let orders = &self.orders;
+            let confirmed = position_confirmed(
+                VENUE,
+                read.map(i128::from),
+                i128::from(orders.position()),
+                past,
+                |position| orders.position_text(position as i64),
+            )
+            .map_err(fatal)?;
+            if confirmed {
+                return Ok(());
+            }
+            self.wait_poll().await?;
+        }
+    }
+}

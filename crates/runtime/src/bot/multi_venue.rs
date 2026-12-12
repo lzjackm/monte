@@ -510,6 +510,7 @@ pub(super) fn live_runtime(
                 )
             }
             VenueConfig::AftermathPerps(_)
+            | VenueConfig::Atlas(_)
             | VenueConfig::Crystal(_)
             | VenueConfig::Perpl(_)
             | VenueConfig::HelloTrade(_)
