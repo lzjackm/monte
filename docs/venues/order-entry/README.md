@@ -18,6 +18,7 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Extended](extended.md) | Starknet | Spot, perpetual | SNIP-12 signed REST + account WS | `cancelId` replace | Yes (`massCancel`) | `deadmanswitch` (30 s) | [Yes](../market-data/extended.md) |
 | [Hyperliquid](hyperliquid.md) | Hyperliquid | Perpetual | Signed L1 actions over WS | `batchModify` (pipelined) | No | `scheduleCancel` (30 s) | [Yes](../market-data/hyperliquid.md) |
 | [Lighter](lighter.md) | Lighter | Perpetual | Signed Schnorr tx over REST + WS | No | Yes (`CancelAllOrders`) | None | [Yes](../market-data/lighter.md) |
+| [ATLAS](atlas.md) | Off-chain | Perpetual | Signed tx over WS (`/seq/ws`) | No | No | None | [Yes](../market-data/atlas.md) |
 | [Binance](binance.md) | Off-chain | Spot, perpetual | WS API + User Data Stream | Spot `cancelReplace`; USD-M `modify` | Yes (per symbol) | None | [Yes](../market-data/binance.md) |
 | [Bybit](bybit.md) | Off-chain | Spot, perpetual | V5 Trade WS + Private WS | No | Yes (per symbol) | None | [Yes](../market-data/bybit.md) |
 | [Coinbase](coinbase.md) | Off-chain | Spot | REST (CDP JWT) + `user` WS | No | No (`batch_cancel`) | None | [Yes](../market-data/coinbase.md) |
@@ -41,6 +42,7 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Extended](extended.md) | `extended-oe`, SNIP-12 REST + account WS | `EXTENDED_API_KEY` + Stark key (`STRATEGY_PRIVATE_KEY`, no gas); USDC collateral / spot balances | No | New signed order with `cancelId`; rejected modify may cancel parent | None |
 | [Hyperliquid](hyperliquid.md) | `hyperliquid-oe`, signed L1 WS | API wallet key for `account_address` (no gas); perp balance | No | `batchModify` by cloid (new cloid, pipelined); crossing cancels old | None |
 | [Lighter](lighter.md) | `lighter-oe`, REST (1 batch in flight) + WS | API key private key (no gas); USDC collateral | No | None (rejected at startup) | None |
+| [ATLAS](atlas.md) | `atlas-oe`, trading WS + account WS | Instruction key bound by the owner (no gas); account collateral | No | None (rejected at startup) | None |
 | [Binance](binance.md) | `binance-oe`, WS API (+ USD-M listenKey) | `BINANCE_API_KEY` + secret (HMAC or Ed25519, no gas); Spot or USD-M wallet | No | Spot `cancelReplace` (`STOP_ON_FAILURE`); USD-M `order.modify` (same IDs) | None |
 | [Bybit](bybit.md) | `bybit-oe`, V5 Trade WS + Private WS | `BYBIT_API_KEY` + `BYBIT_API_SECRET` (no gas); UTA balances | No | None (rejected at startup) | None |
 | [Coinbase](coinbase.md) | `coinbase-oe`, REST + `user` WS | CDP API key name + private key (no gas); portfolio spot balances | No | None (rejected at startup) | None |
@@ -62,6 +64,7 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Extended](extended.md) | Account WS `TRADE` | Account (perp) / balance − `target_base_quantity` (spot) | Cancelled (other market stops startup) | One `massCancel` · 10 s | Worker sends `massCancel` (DMS stays armed) |
 | [Hyperliquid](hyperliquid.md) | `userFills` | Account | Cancelled | Cancel per order (1 batch) · 10 s | Socket cancels + REST open-orders sweep (`scheduleCancel` fallback) |
 | [Lighter](lighter.md) | `account_all_trades` | Account | Cancelled | One `CancelAllOrders` · 10 s | Worker sends `CancelAllOrders` |
+| [ATLAS](atlas.md) | `stream.orders` | Account | Cancelled (this writer's orders only; others logged and left) | Cancel per order over HTTP + sweep · 10 s | Per-order cancel + sweep of this writer's orders |
 | [Binance](binance.md) | Spot: `executionReport`; USD-M: `ORDER_TRADE_UPDATE` | Balance − `target_base_quantity` (spot) / account (perp) | Cancelled (other symbol stops startup) | Spot `openOrders.cancelAll`; USD-M `DELETE allOpenOrders` · 10 s | REST cancel-all for the symbol |
 | [Bybit](bybit.md) | `execution.<category>` | Account (linear) / balance − `target_base_quantity` (spot) | Cancelled | One REST `cancel-all` · 10 s | REST `cancel-all` for `(category, symbol)` |
 | [Coinbase](coinbase.md) | `user` channel (cumulative deltas) | Balance − `target_base_quantity` | Cancelled | Batched `batch_cancel` by order ID · 10 s | REST `batch_cancel` of open orders on product |

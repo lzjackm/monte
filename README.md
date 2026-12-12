@@ -67,6 +67,7 @@ See [System Overview](docs/architecture/overview.md) for the full packet lifecyc
 | **Extended** | [✓](docs/venues/market-data/extended.md) | [✓](docs/venues/order-entry/extended.md) | Starknet / Arc | Spot, perpetual | Levels |
 | **Hyperliquid** | [✓](docs/venues/market-data/hyperliquid.md) | [✓](docs/venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual | Levels |
 | **Lighter** | [✓](docs/venues/market-data/lighter.md) | [✓](docs/venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
+| **ATLAS** | [✓](docs/venues/market-data/atlas.md) | [✓](docs/venues/order-entry/atlas.md) | Off-chain | Perpetual | Levels |
 | **Binance** | [✓](docs/venues/market-data/binance.md) | [✓](docs/venues/order-entry/binance.md) | Off-chain | Spot, perpetual | Levels |
 | **Bitget** | [✓](docs/venues/market-data/bitget.md) | | Off-chain | Spot, perpetual | Levels |
 | **Bybit** | [✓](docs/venues/market-data/bybit.md) | [✓](docs/venues/order-entry/bybit.md) | Off-chain | Spot, perpetual | Levels |

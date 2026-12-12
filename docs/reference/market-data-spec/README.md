@@ -134,6 +134,8 @@ nanoseconds:
 | **KuCoin** — trades (`trade`) | `receivedTimestampNs` | `d.M` (ns matching-engine time) | `P` (ns publish time) |
 | **Lighter** — book (`order_book`) | `receivedTimestampNs` | `last_updated_at` (μs) | — (not archived separately) |
 | **Lighter** — trades (`trade`) | `receivedTimestampNs` | `transaction_time` (μs) | — (not archived separately) |
+| **ATLAS** — book (`order_book`) | `receivedTimestampNs` | Message `timestamp` (ms) | — (not archived separately) |
+| **ATLAS** — trades (`trades`) | `receivedTimestampNs` | Trade `timestamp` (ms) | — (not archived separately) |
 | **Extended** — book (`full`, `bbo`) | `receivedTimestampNs` | Envelope `ts` (ms; minute images use write time) | — (null) |
 | **Extended** — trades (`trades`) | `receivedTimestampNs` | Trade `T` (ms) | Envelope `ts` (ms) |
 | **OKX** — book & trades | `receivedTimestampNs` | `ts` (ms) | — (not archived separately) |
