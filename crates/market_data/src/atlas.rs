@@ -23,8 +23,8 @@ use crate::live_publish::{
 use crate::recorded_instruments::load_recorded;
 use crate::recorder_common::{
     AvroCodecChoice, ShutdownSignal, env_var_any, market_data_root_env, now_timestamp_ns,
-    optional_long_value, parse_decimal_f64, parse_segment_duration_env, rest_client,
-    run_seconds_env, timestamp_ms_to_ns,
+    optional_long_value, parse_non_negative_decimal_f64, parse_positive_decimal_f64,
+    parse_segment_duration_env, rest_client, run_seconds_env, timestamp_ms_to_ns,
 };
 use crate::recorder_websocket::{
     DEFAULT_SILENCE_LIMIT, connect_websocket, drain_ready_frames, skip_interval,
@@ -38,7 +38,7 @@ use monte_core::Side;
 use monte_venues::atlas::{self, MarketDefinition, MarketKind};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tokio::time::{Duration, Instant, interval, sleep_until};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
@@ -89,6 +89,9 @@ struct App {
     /// Requests sent and not answered: subscribes by id, to what they name.
     pending: HashMap<u64, (u64, Stream)>,
     subscriptions: HashMap<String, Subscription>,
+    /// Subscriptions this recorder intentionally dropped after a gap, so a
+    /// matching `stream.closed` notification does not exit the recorder.
+    unsubscribed: HashSet<String>,
     next_id: u64,
 }
 
@@ -134,6 +137,7 @@ impl App {
             markets,
             pending: HashMap::new(),
             subscriptions: HashMap::new(),
+            unsubscribed: HashSet::new(),
             next_id: 1,
         })
     }
@@ -243,9 +247,6 @@ impl App {
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
-        if self.subscriptions.remove(subscription_id).is_none() {
-            return Ok(());
-        }
         eprintln!(
             "ATLAS {} {market_id} lost frames; resubscribing",
             stream.name()
@@ -257,11 +258,6 @@ impl App {
         ws.send(Message::Text(request.to_string().into()))
             .await
             .context("failed to unsubscribe ATLAS")?;
-        if let Some(market) = self.markets.get_mut(&market_id)
-            && stream == Stream::OrderBook
-        {
-            market.book_update_id = None;
-        }
         self.subscribe(ws, market_id, stream).await
     }
 
@@ -280,7 +276,14 @@ impl App {
             Some("stream.order_book" | "stream.trades") => {
                 self.on_frame(&message["params"], received_ns)
             }
-            Some("stream.closed") => bail!("ATLAS closed a subscription: {}", message["params"]),
+            Some("stream.closed") => {
+                if let Some(sub_id) = message["params"]["subscriptionId"].as_str()
+                    && self.unsubscribed.remove(sub_id)
+                {
+                    return Ok(None);
+                }
+                bail!("ATLAS closed a subscription: {}", message["params"])
+            }
             _ => Ok(None),
         }
     }
@@ -317,20 +320,31 @@ impl App {
     ) -> Result<Option<(String, u64, Stream)>> {
         let subscription_id = params["subscriptionId"].as_str().unwrap_or_default();
         // A frame of a subscription already dropped, or not yet answered.
-        let Some(subscription) = self.subscriptions.get_mut(subscription_id) else {
-            return Ok(None);
+        let (market_id, stream, expected_seq) = match self.subscriptions.get(subscription_id) {
+            Some(subscription) => (
+                subscription.market_id,
+                subscription.stream,
+                subscription.seq.map_or(1, |last| last + 1),
+            ),
+            None => return Ok(None),
         };
-        let lost = Some((
-            subscription_id.to_owned(),
-            subscription.market_id,
-            subscription.stream,
-        ));
+        let drop_lost = |app: &mut Self| -> Option<(String, u64, Stream)> {
+            app.subscriptions.remove(subscription_id);
+            app.unsubscribed.insert(subscription_id.to_owned());
+            if stream == Stream::OrderBook
+                && let Some(market) = app.markets.get_mut(&market_id)
+            {
+                market.book_update_id = None;
+            }
+            Some((subscription_id.to_owned(), market_id, stream))
+        };
         let seq = number(&params["seq"]).context("ATLAS frame without seq")?;
-        if seq != subscription.seq.map_or(1, |last| last + 1) {
-            return Ok(lost);
+        if seq != expected_seq {
+            return Ok(drop_lost(self));
         }
-        subscription.seq = Some(seq);
-        let (market_id, stream) = (subscription.market_id, subscription.stream);
+        if let Some(subscription) = self.subscriptions.get_mut(subscription_id) {
+            subscription.seq = Some(seq);
+        }
         let Some(market) = self.markets.get_mut(&market_id) else {
             return Ok(None);
         };
@@ -341,7 +355,7 @@ impl App {
                 if market.on_book(data, snapshot, seq, received_ns)? {
                     Ok(None)
                 } else {
-                    Ok(lost)
+                    Ok(drop_lost(self))
                 }
             }
             Stream::Trades => {
@@ -383,6 +397,26 @@ fn number(value: &JsonValue) -> Option<u64> {
     }
 }
 
+/// A timestamp in milliseconds: absent/null falls back to `received_ns`,
+/// integer or decimal string converts to nanoseconds, anything else errors.
+fn parse_timestamp_ns(value: &JsonValue, received_ns: i64) -> Result<i64> {
+    match value {
+        JsonValue::Null => Ok(received_ns),
+        JsonValue::String(text) => {
+            let ms: i64 = text
+                .parse()
+                .with_context(|| format!("bad ATLAS timestamp {text:?}"))?;
+            timestamp_ms_to_ns(VENUE, ms)
+        }
+        other => {
+            let ms = other
+                .as_i64()
+                .with_context(|| format!("bad ATLAS timestamp {other}"))?;
+            timestamp_ms_to_ns(VENUE, ms)
+        }
+    }
+}
+
 struct MarketRuntime {
     config: MarketConfig,
     live: LiveBatcher,
@@ -402,29 +436,28 @@ impl MarketRuntime {
     ) -> Result<bool> {
         let update_id = number(&data["updateId"]).context("ATLAS book without updateId")?;
         let prev_update_id = number(&data["prevUpdateId"]);
-        let timestamp_ns = data["timestamp"]
-            .as_i64()
-            .map(|ms| timestamp_ms_to_ns(VENUE, ms))
-            .transpose()?
-            .unwrap_or(received_ns);
-        let levels = |side: &str| -> Result<Vec<Level>> {
-            data[side]
-                .as_array()
-                .into_iter()
-                .flatten()
+        let timestamp_ns = parse_timestamp_ns(&data["timestamp"], received_ns)?;
+        let levels = |side: &str, required: bool| -> Result<Vec<Level>> {
+            let entries = match &data[side] {
+                JsonValue::Array(items) => items.as_slice(),
+                JsonValue::Null if !required => &[],
+                other => bail!("ATLAS order_book {side} is not an array: {other}"),
+            };
+            entries
+                .iter()
                 .map(|pair| {
                     let text = |index: usize| pair[index].as_str().unwrap_or_default();
                     Ok(Level {
-                        price: parse_decimal_f64(VENUE, text(0), "book price")?,
-                        size: parse_decimal_f64(VENUE, text(1), "book size")?,
+                        price: parse_positive_decimal_f64(VENUE, text(0), "book price")?,
+                        size: parse_non_negative_decimal_f64(VENUE, text(1), "book size")?,
                     })
                 })
                 .collect()
         };
         let payload = if snapshot {
             AtlasPayload::Snapshot {
-                bids: levels("bids")?,
-                asks: levels("asks")?,
+                bids: levels("bids", true)?,
+                asks: levels("asks", true)?,
             }
         } else {
             let Some(book) = self.book_update_id else {
@@ -434,12 +467,15 @@ impl MarketRuntime {
             if update_id <= book {
                 return Ok(true);
             }
-            if prev_update_id.is_some_and(|prev| prev > book) {
+            let Some(prev) = prev_update_id else {
+                return Ok(false);
+            };
+            if prev > book {
                 return Ok(false);
             }
             let mut changes = Vec::new();
             for (side, name) in [(Side::Buy, "bids"), (Side::Sell, "asks")] {
-                for level in levels(name)? {
+                for level in levels(name, false)? {
                     changes.push(LevelChange {
                         side,
                         price: level.price,
@@ -471,11 +507,7 @@ impl MarketRuntime {
             "sell" => Side::Sell,
             other => bail!("ATLAS trade side {other:?}"),
         };
-        let timestamp_ns = trade["timestamp"]
-            .as_i64()
-            .map(|ms| timestamp_ms_to_ns(VENUE, ms))
-            .transpose()?
-            .unwrap_or(received_ns);
+        let timestamp_ns = parse_timestamp_ns(&trade["timestamp"], received_ns)?;
         self.append(AtlasEvent {
             timestamp_ns,
             received_timestamp_ns: received_ns,
@@ -487,8 +519,8 @@ impl MarketRuntime {
             stream_seq: i64::try_from(seq).ok(),
             payload: AtlasPayload::Trade {
                 side,
-                price: parse_decimal_f64(VENUE, text("price"), "trade price")?,
-                size: parse_decimal_f64(VENUE, text("size"), "trade size")?,
+                price: parse_positive_decimal_f64(VENUE, text("price"), "trade price")?,
+                size: parse_non_negative_decimal_f64(VENUE, text("size"), "trade size")?,
                 trade_id: match &trade["tradeId"] {
                     JsonValue::String(id) => id.clone(),
                     other => other.to_string(),

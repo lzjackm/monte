@@ -358,7 +358,9 @@ OKX, Binance, Bybit, Coinbase, Travix, or Polymarket, startup:
 
 Startup **refuses to start** when it detects:
 - **An order in another market:** indicates a shared or misconfigured wallet
-  (KURU2 reads only its own market, so it cannot catch this). Startup cancels
+  (KURU2 reads only its own market, so it cannot catch this; ATLAS allows
+  resting orders on other markets of the same account and refuses another
+  writer's resting order on its own market). Startup cancels
   and confirms its own market's resting orders first so they are not left
   unmanaged, leaves the foreign-market order untouched, and then refuses to
   trade. Fatal-error sweeps on Crystal and Perpl filter to their own market so

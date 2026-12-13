@@ -49,18 +49,22 @@ pub fn atlas_account(venue: &AtlasVenueConfig) -> Result<String, String> {
 /// The market's order size rules: whole lots, at least `min_order_size`,
 /// and worth at least `min_order_notional`, as the venue checks them. A
 /// simulation reads the same limits from the recording's definition.
-pub fn atlas_order_rules(definition: &MarketDefinition) -> OrderSizeRules {
-    let number = |text: &str| {
+pub fn atlas_order_rules(definition: &MarketDefinition) -> Result<OrderSizeRules, String> {
+    let parse_non_negative = |field: &str, text: &str| -> Result<f64, String> {
         text.parse::<f64>()
             .ok()
             .filter(|value| value.is_finite() && *value >= 0.0)
-            .unwrap_or(0.0)
+            .ok_or_else(|| format!("invalid ATLAS {field}: {text:?}"))
     };
-    OrderSizeRules {
-        size_units: monte_market_data::replay::units_per_step(number(&definition.lot_size)),
-        min_notional: number(&definition.min_order_notional),
-        min_quantity: number(&definition.min_order_size),
+    let lot = parse_non_negative("lot_size", &definition.lot_size)?;
+    if lot <= 0.0 {
+        return Err(format!("non-positive ATLAS lot_size: {:?}", definition.lot_size));
     }
+    Ok(OrderSizeRules {
+        size_units: Some(monte_market_data::replay::units_per_step(lot).unwrap_or(1.0 / lot)),
+        min_notional: parse_non_negative("min_order_notional", &definition.min_order_notional)?,
+        min_quantity: parse_non_negative("min_order_size", &definition.min_order_size)?,
+    })
 }
 
 /// Connect to ATLAS and start the venue. Startup checks the market, tick and
@@ -91,7 +95,7 @@ pub fn build_atlas_live_venue(
     crate::wallet_lock::claim_atlas_account_market(&account, market_id)?;
     let api_url = atlas_api_url(venue);
     let definition = fetch_definition_blocking(api_url, market_id).map_err(venue_error)?;
-    let order_rules = atlas_order_rules(&definition);
+    let order_rules = atlas_order_rules(&definition).map_err(venue_error)?;
     let live = connect_atlas_live_venue(AtlasLiveConfig {
         instrument,
         definition,
@@ -145,11 +149,18 @@ mod tests {
             multiplier: "1".to_owned(),
             aggressive_collar_bps: 125,
         };
-        let rules = atlas_order_rules(&definition);
+        let rules = atlas_order_rules(&definition).unwrap();
         assert_eq!(rules.size_units, Some(100_000.0));
         assert_eq!(rules.min_quantity, 0.00001);
         assert_eq!(rules.min_notional, 10.0);
         assert!(!rules.meets_minimum(0.0001, 70_000.0));
         assert!(rules.meets_minimum(0.001, 70_000.0));
+
+        let mut large_lot = definition;
+        large_lot.lot_size = "100".to_owned();
+        let rules = atlas_order_rules(&large_lot).unwrap();
+        assert_eq!(rules.size_units, Some(0.01));
+        assert!(rules.is_on_grid(300.0));
+        assert!(!rules.is_on_grid(150.0));
     }
 }

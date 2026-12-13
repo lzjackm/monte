@@ -52,7 +52,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Startup and Shutdown
 
-- Startup checks the instrument and tick against `getSymbols`, and that the instruction key is bound to the account with the Full scope and increasing nonces (`atlas.getKeys`). It cancels the orders this writer rests on the market (client order IDs with its tag and nonce channel) over HTTP and confirms none is left. Orders of other writers on the account, on this market or any other, are logged and left.
+- Startup checks the instrument and tick against `getSymbols`, and that the instruction key is bound to the account with the Full scope and increasing nonces (`atlas.getKeys`). It cancels the orders this writer rests on the market (client order IDs with its tag and nonce channel) over HTTP and confirms none is left. Orders of other writers on other markets are logged and left; an order of another writer on this strategy's market refuses startup (after our own orders are cancelled).
 - It then subscribes to `stream.orders` and opens `/seq/ws` with a handshake frame the instruction key signs (EIP-712 `RetailWsHandshake`).
 - Shutdown cancels each open order by client order ID over HTTP, then sweeps this writer's orders on the market. The venue's `cancelAllOrders` is never sent: it would take other writers' orders on the market too.
 - `shutdown_grace_secs` defaults to 10, as on the other off-chain venues.

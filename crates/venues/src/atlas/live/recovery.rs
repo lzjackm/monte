@@ -24,8 +24,8 @@
 use super::super::orders::{Reply, Unanswered, client_order_id_hex, outcome_unknown};
 use super::{Session, VENUE, open_account_stream, open_trading_socket};
 use crate::live_session::{
-    Interrupt, SessionEnd, drain_commands_during_recovery, fatal, position_confirmed,
-    retry_until_or_shutdown, wait_poll_commands,
+    SessionEnd, drain_commands_during_recovery, fatal, position_confirmed,
+    reject_command_during_recovery, retry_until_or_shutdown,
 };
 use crate::worker::now_timestamp_ns;
 use futures_util::StreamExt;
@@ -87,13 +87,11 @@ impl Session {
         .map_err(reconnect_failed)?;
         self.account_heard = Instant::now();
         self.trading_heard = Instant::now();
+        let unanswered_deadline = Instant::now() + self.limits.settle;
+        self.settle_unanswered(unanswered_deadline).await?;
         let settle_deadline = Instant::now() + self.limits.settle;
-        self.settle_unanswered(settle_deadline).await?;
-        let settle_deadline = settle_deadline.max(Instant::now());
         self.await_fills(settle_deadline).await?;
         self.confirm_position(settle_deadline).await?;
-        // Settling may wait out a placement's nonce: the sockets were not
-        // read meanwhile.
         self.account_heard = Instant::now();
         self.trading_heard = Instant::now();
         if drain_commands_during_recovery(&mut self.commands, &self.output, VENUE) {
@@ -108,16 +106,46 @@ impl Session {
         Ok(())
     }
 
-    /// Wait one poll, refusing requests meanwhile; the strategy dropping the
-    /// venue ends recovery.
+    /// Wait one poll while draining replayed account frames, answering
+    /// trading-socket pings, and refusing strategy requests; the strategy
+    /// dropping the venue ends recovery.
     async fn wait_poll(&mut self) -> Result<(), SessionEnd> {
-        wait_poll_commands(self.limits.poll, &mut self.commands, &self.output, VENUE)
-            .await
-            .map_err(|interrupt| match interrupt {
-                Interrupt::Shutdown => SessionEnd::Shutdown,
-                Interrupt::Lost(reason) => SessionEnd::Disconnected(reason),
-                Interrupt::Failed(error) => fatal(error),
-            })
+        let wake = tokio::time::sleep(self.limits.poll);
+        tokio::pin!(wake);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut wake => return Ok(()),
+                command = self.commands.recv() => {
+                    let Some(command) = command else {
+                        return Err(SessionEnd::Shutdown);
+                    };
+                    reject_command_during_recovery(command, &self.output, VENUE);
+                }
+                frame = self.account_socket.next() => {
+                    match self.on_account_frame(frame).await {
+                        Ok(()) => {}
+                        Err(SessionEnd::Disconnected(reason)) => {
+                            return Err(fatal(ExecutionError::new(format!(
+                                "ATLAS account stream lost again while recovering: {reason}"
+                            ))));
+                        }
+                        Err(end) => return Err(end),
+                    }
+                }
+                frame = self.trading_socket.next() => {
+                    match self.on_trading_frame(frame).await {
+                        Ok(()) => {}
+                        Err(SessionEnd::Disconnected(reason)) => {
+                            return Err(fatal(ExecutionError::new(format!(
+                                "ATLAS trading socket lost again while recovering: {reason}"
+                            ))));
+                        }
+                        Err(end) => return Err(end),
+                    }
+                }
+            }
+        }
     }
 
     /// Settle each write whose answer was lost: a cancel from its resend's
@@ -205,22 +233,29 @@ impl Session {
     /// Apply the replayed reports until no ended order waits for fills.
     async fn await_fills(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
         while self.orders.awaiting_fills() {
-            let frame = tokio::select! {
-                frame = self.account_socket.next() => frame,
+            tokio::select! {
+                command = self.commands.recv() => {
+                    let Some(command) = command else {
+                        return Err(SessionEnd::Shutdown);
+                    };
+                    reject_command_during_recovery(command, &self.output, VENUE);
+                }
+                frame = self.account_socket.next() => {
+                    match self.on_account_frame(frame).await {
+                        Ok(()) => {}
+                        Err(SessionEnd::Disconnected(reason)) => {
+                            return Err(fatal(ExecutionError::new(format!(
+                                "ATLAS account stream lost again while recovering: {reason}"
+                            ))));
+                        }
+                        Err(end) => return Err(end),
+                    }
+                }
                 _ = tokio::time::sleep_until(deadline) => {
                     return Err(fatal(ExecutionError::new(
                         "ATLAS fills an order's ending promised never arrived",
                     )));
                 }
-            };
-            match self.on_account_frame(frame).await {
-                Ok(()) => {}
-                Err(SessionEnd::Disconnected(reason)) => {
-                    return Err(fatal(ExecutionError::new(format!(
-                        "ATLAS account stream lost again while recovering: {reason}"
-                    ))));
-                }
-                Err(end) => return Err(end),
             }
         }
         Ok(())

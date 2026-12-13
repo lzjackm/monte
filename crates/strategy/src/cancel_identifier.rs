@@ -76,6 +76,7 @@ mod tests {
             );
         }
         for instrument in [
+            "ATLAS.BTCUSDTP",
             "CRYSTAL.MONUSDC",
             "HELLOTRADE.BTCUSD",
             "HYPERLIQUID.MONUSDCP",

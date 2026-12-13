@@ -272,15 +272,32 @@ fn extended_rules(definition: &Value) -> Result<RecordedSizeRules> {
 }
 
 /// Whole lots of `lot_size`, `min_order_size`, and `min_order_notional`,
-/// each decimal text. A lot of more than one unit (PUMP's 100) has no
-/// `size_units`; its minimum order size is one lot.
+/// each decimal text. A lot larger than one unit (e.g. PUMP's 100) uses
+/// fractional `size_units = 1.0 / lot`.
 fn atlas_rules(definition: &Value) -> Result<RecordedSizeRules> {
     let lot = decimal_field(definition, "lot_size")?.context("has no lot_size")?;
-    anyhow::ensure!(lot > 0.0, "lot_size {lot} is not positive");
+    anyhow::ensure!(
+        lot.is_finite() && lot > 0.0,
+        "lot_size {lot} is not a positive finite number"
+    );
+    let min_notional = decimal_field(definition, "min_order_notional")?
+        .map(|min| {
+            (min.is_finite() && min >= 0.0)
+                .then_some(min)
+                .with_context(|| format!("min_order_notional {min} is invalid"))
+        })
+        .transpose()?;
+    let min_quantity = decimal_field(definition, "min_order_size")?
+        .map(|min| {
+            (min.is_finite() && min >= 0.0)
+                .then_some(min)
+                .with_context(|| format!("min_order_size {min} is invalid"))
+        })
+        .transpose()?;
     Ok(RecordedSizeRules {
-        size_units: units_per_step(lot),
-        min_notional: decimal_field(definition, "min_order_notional")?,
-        min_quantity: decimal_field(definition, "min_order_size")?,
+        size_units: Some(units_per_step(lot).unwrap_or(1.0 / lot)),
+        min_notional,
+        min_quantity,
     })
 }
 

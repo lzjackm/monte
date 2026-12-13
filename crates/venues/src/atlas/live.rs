@@ -680,8 +680,9 @@ async fn cancel_by_seq(
 struct RestingAtlasOrder(Value);
 
 /// This writer's orders at startup: listed by `getOpenOrders`, and cancelled
-/// by order `seq`. Orders of other writers on the account, on this market
-/// or another, are logged and left.
+/// by order `seq`. Orders of other writers on other markets are logged and
+/// left; orders of another writer on this strategy's market refuse startup
+/// after our own orders are cancelled.
 struct RestingAtlasOrders<'a> {
     runtime: &'a tokio::runtime::Runtime,
     rest: &'a Rest,
@@ -696,16 +697,36 @@ impl RestingAtStartup for RestingAtlasOrders<'_> {
             .runtime
             .block_on(self.rest.open_orders())
             .map_err(ExecutionError::new)?;
+        let market_id = self.orders.units().market_id;
         let mine: Vec<Value> = ours(self.orders, &resting).cloned().collect();
-        let others = resting.len() - mine.len();
-        if others > 0 {
+        let same_market_foreign: Vec<&Value> = resting
+            .iter()
+            .filter(|order| {
+                order["marketId"].as_u64() == Some(market_id)
+                    && !order["clOrdId"]
+                        .as_str()
+                        .and_then(parse_client_order_id)
+                        .is_some_and(|id| self.orders.ids().is_ours(&id))
+            })
+            .collect();
+        let other_markets = resting.len() - mine.len() - same_market_foreign.len();
+        if other_markets > 0 {
             eprintln!(
-                "ATLAS: account {} rests {others} orders of other writers; leaving them",
+                "ATLAS: account {} rests {other_markets} orders on other markets; leaving them",
                 self.rest.account
             );
         }
-        Ok(RestingOrders::own_only(
+        let foreign_error = (!same_market_foreign.is_empty()).then(|| {
+            ExecutionError::new(format!(
+                "ATLAS account {} rests {} order(s) of another writer on {} (market {market_id})",
+                self.rest.account,
+                same_market_foreign.len(),
+                self.orders.units().symbol
+            ))
+        });
+        Ok(RestingOrders::with_other_market(
             mine.into_iter().map(RestingAtlasOrder).collect(),
+            foreign_error,
         ))
     }
 
@@ -734,6 +755,10 @@ impl RestingAtlasSweep<'_> {
             eprintln!("ATLAS: cancelling {} orders at shutdown", mine.len());
             cancel_by_seq(self.rest, self.orders, &mine).await?;
             tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let resting = self.rest.open_orders().await?;
+        if ours(self.orders, &resting).next().is_none() {
+            return Ok(());
         }
         Err("orders still rest after 3 rounds of shutdown cancels".to_owned())
     }

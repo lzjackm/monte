@@ -116,15 +116,26 @@ impl Rest {
     pub(crate) async fn open_orders(&self) -> Result<Vec<Value>, String> {
         let mut orders = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
         loop {
             let mut params = json!({"accountAddress": self.account, "limit": 500});
             if let Some(cursor) = &cursor {
                 params["cursor"] = json!(cursor);
             }
             let page = self.account_rpc("atlas.getOpenOrders", params).await?;
-            orders.extend(page["rows"].as_array().into_iter().flatten().cloned());
+            let rows = page["rows"]
+                .as_array()
+                .ok_or_else(|| format!("ATLAS getOpenOrders: unexpected reply {page}"))?;
+            orders.extend(rows.iter().cloned());
             match page["nextCursor"].as_str() {
-                Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
+                Some(next) if !next.is_empty() => {
+                    if !seen_cursors.insert(next.to_owned()) {
+                        return Err(format!(
+                            "ATLAS getOpenOrders: repeated nextCursor {next}"
+                        ));
+                    }
+                    cursor = Some(next.to_owned());
+                }
                 _ => return Ok(orders),
             }
         }
@@ -142,12 +153,16 @@ impl Rest {
         let rows = positions
             .as_array()
             .ok_or_else(|| format!("ATLAS getPositions: unexpected reply {positions}"))?;
-        Ok(rows
+        let Some(row) = rows
             .iter()
             .find(|row| row["marketId"].as_u64() == Some(market_id))
-            .and_then(|row| row["size"].as_str())
-            .unwrap_or("0")
-            .to_owned())
+        else {
+            return Ok("0".to_owned());
+        };
+        row["size"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("ATLAS getPositions: position row without size: {row}"))
     }
 
     /// The newest order placed under client order ID `id`, or `None`.

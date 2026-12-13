@@ -84,7 +84,7 @@ impl MarketUnits {
     fn steps(value: f64, step: f64) -> Option<i64> {
         let steps = value / step;
         let whole = steps.round();
-        let on_grid = (steps - whole).abs() <= 1e-6 * whole.max(1.0);
+        let on_grid = (steps - whole).abs() <= (1e-9 * whole.max(1.0)).min(1e-6);
         (value.is_finite() && whole >= 1.0 && whole < (1u64 << 53) as f64 && on_grid)
             .then_some(whole as i64)
     }
@@ -195,6 +195,11 @@ pub(crate) mod tests {
         assert_eq!(units.quantity(0.00123, 70_300.0).unwrap(), 123_000);
         assert!(matches!(
             units.quantity(0.000001, 70_300.0),
+            Err(RejectReason::InvalidSize(_))
+        ));
+        // 5.000005 BTC is half a lot off grid at 500_000 lots: must be refused, not rounded.
+        assert!(matches!(
+            units.quantity(5.000005, 70_300.0),
             Err(RejectReason::InvalidSize(_))
         ));
         // 0.0001 BTC at 70300 is 7.03 USDT, under the 10 USDT minimum.

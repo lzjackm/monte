@@ -47,6 +47,12 @@ impl ClientOrderIds {
         let counter = u64::from_be_bytes(id[8..].try_into().expect("16-byte ID"));
         self.is_ours(id) && (self.start..self.next).contains(&counter)
     }
+
+    /// Whether an earlier session on this channel issued `id` (`counter < start`).
+    pub(crate) fn is_earlier_session(&self, id: &ClientOrderId) -> bool {
+        let counter = u64::from_be_bytes(id[8..].try_into().expect("16-byte ID"));
+        self.is_ours(id) && counter < self.start
+    }
 }
 
 pub(crate) fn client_order_id_hex(id: &ClientOrderId) -> String {

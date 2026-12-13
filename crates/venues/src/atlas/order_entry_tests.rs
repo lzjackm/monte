@@ -1215,10 +1215,12 @@ fn the_live_venue_starts_and_trades() {
         "atlas.getOpenOrders",
         vec![
             json!({"rows": [resting_order(ours, MARKET_ID, 11),
-                            resting_order(other_channel, MARKET_ID, 12),
+                            resting_order(other_channel, 4_294_967_298, 12),
                             resting_order(ours, 4_294_967_298, 13)],
                    "nextCursor": null}),
-            json!({"rows": [resting_order(other_channel, MARKET_ID, 12)], "nextCursor": null}),
+            json!({"rows": [resting_order(other_channel, 4_294_967_298, 12),
+                            resting_order(ours, 4_294_967_298, 13)],
+                   "nextCursor": null}),
         ],
     );
     api.result(
@@ -1447,4 +1449,156 @@ fn shutdown_cancels_what_rests() {
     let cancel = api.expect("/seq/tx");
     assert_eq!(cancel_target(&cancel.body), order.client_order_id);
     api.expect("atlas.getOpenOrders");
+}
+
+/// Another writer's resting order on this strategy's market refuses startup
+/// (after our own resting orders on the market are cancelled first).
+#[test]
+fn startup_refuses_another_writers_order_on_same_market() {
+    let sockets = MockSockets::start();
+    let api = MockApi::start();
+    let ours = "0x4d4e5445020000000000000000000001";
+    let other_channel = "0x4d4e5445010000000000000000000001";
+    api.results(
+        "atlas.getOpenOrders",
+        vec![
+            json!({"rows": [resting_order(ours, MARKET_ID, 11),
+                            resting_order(other_channel, MARKET_ID, 12)],
+                   "nextCursor": null}),
+            json!({"rows": [resting_order(other_channel, MARKET_ID, 12)], "nextCursor": null}),
+        ],
+    );
+    let error = spawn(live_config(&sockets, &api)).err().unwrap();
+    assert!(
+        error.to_string().contains("another writer"),
+        "{error}"
+    );
+    // Our own order (seq 11) was cancelled first; the foreign order (seq 12) was not.
+    let cancel = api.expect("/seq/tx");
+    let envelope = envelope_of(&cancel.body);
+    let command = command_bytes(&envelope);
+    assert_eq!(u64::from_be_bytes(command[44..52].try_into().unwrap()), 11);
+    assert!(
+        api.try_expect("/seq/tx", Duration::from_millis(100))
+            .is_none()
+    );
+}
+
+/// A resting GTC order that fills while disconnected is reconciled from the
+/// replayed account stream during recovery's position confirmation.
+#[test]
+fn recovery_drains_replayed_fill_of_resting_order() {
+    let sockets = MockSockets::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&sockets, &api)).unwrap();
+    sockets.expect_handshake();
+    venue.submit(gtc("q1", Side::Buy, 70_000.0, 0.5)).unwrap();
+    let write = sockets.expect_write();
+    let order = placed(&write);
+    sockets.answer(&write, ack(&order.client_order_id, "0.5", "0", "0.5", 9));
+    let events = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(matches!(events.as_slice(), [OrderEvent::Accepted { .. }]));
+
+    // Disconnect while resting; the order fills while away.
+    api.result(
+        "atlas.getPositions",
+        json!([{"marketId": MARKET_ID, "size": "0.5"}]),
+    );
+    sockets.close_trading();
+    sockets.expect_subscribe();
+    sockets.restart_stream();
+    sockets.push_fill(fill("t_away", &order.client_order_id, "buy", "0.5"));
+
+    let events = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Filled { quantity, left_book: true, .. }] if (*quantity - 0.5).abs() < 1e-9
+    ));
+    assert!(venue.check_health().is_ok());
+}
+
+/// An order that ends while a cancel is in-flight does not leak when the
+/// cancel is refused (code 44) and never emits duplicate `Expired`.
+#[test]
+fn ended_order_with_in_flight_cancel_forgets_and_does_not_duplicate_expired() {
+    let mut orders = orders();
+    let (place_id, order) = send_one(&mut orders, gtc("q1", Side::Buy, 70_000.0, 0.5));
+    let cl = &order.client_order_id;
+    orders
+        .on_reply(place_id, Reply::Result(ack(cl, "0.5", "0", "0.5", 9)), NOW)
+        .unwrap();
+    assert_eq!(orders.cancel(&cancel("q1")), CancelAction::Queued);
+    let cancel_send = orders.take_sends(NOW).remove(0);
+
+    // Order expires while cancel is still in flight.
+    let mut stream = Stream::new();
+    let report = json!({"orderId": "perp:1:9", "clOrdId": cl, "status": "expired",
+                        "filledSize": "0", "remainingSize": "0"});
+    let events = frame_events(&mut orders, stream.order(report.clone()));
+    assert!(matches!(events.as_slice(), [OrderEvent::Expired { .. }]));
+
+    // A duplicate report before the cancel reply must not emit a second Expired.
+    let dup = frame_events(&mut orders, stream.order(report));
+    assert!(dup.is_empty(), "{dup:?}");
+
+    // Cancel fails with 44: order is forgotten cleanly, no duplicate Expired.
+    let events = plain(
+        orders
+            .on_reply(
+                cancel_send.id,
+                Reply::Error {
+                    code: 44,
+                    message: "not found".to_owned(),
+                },
+                NOW,
+            )
+            .unwrap(),
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::CancelRejected {
+            reason: RejectReason::OrderNotLive(_),
+            ..
+        }]
+    ));
+    assert!(!orders.has_open_orders());
+    assert!(orders.unanswered().is_empty());
+}
+
+/// A lost placement whose venue record has status `rejected` is settled as
+/// `Rejected`, not `Accepted` + `Expired`.
+#[test]
+fn a_lost_placement_recorded_rejected_is_settled_rejected() {
+    let mut orders = orders();
+    let (_, order) = send_one(&mut orders, ioc("o1", Side::Buy, 70_300.0, 0.5));
+    let record = json!({"orderId": "perp:1:77", "seq": 77, "clOrdId": order.client_order_id,
+                        "marketId": MARKET_ID, "status": "rejected",
+                        "size": "0.5", "filledSize": "0", "remainingSize": "0", "txId": "0xabc"});
+    let events = plain(
+        orders
+            .settle_lost_placement(&"o1".into(), Some(&record), NOW)
+            .unwrap(),
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Rejected { .. }]
+    ));
+    assert!(!orders.has_open_orders());
+}
+
+/// A fill carrying our nonce channel with a counter >= next (a concurrent
+/// writer on the same channel) is fatal, not ignored as an earlier session.
+#[test]
+fn a_future_counter_fill_on_our_channel_is_fatal() {
+    let mut orders = orders();
+    let mut future_id = [0u8; 16];
+    future_id[..4].copy_from_slice(b"MNTE");
+    future_id[4] = CHANNEL;
+    future_id[8..].copy_from_slice(&(NOW + 10_000).to_be_bytes());
+    let cl = crate::evm::hex::hex_data(future_id);
+    let mut stream = Stream::new();
+    let error = orders
+        .on_orders_frame(&stream.fill(fill("t_future", &cl, "buy", "0.1")), NOW)
+        .unwrap_err();
+    assert!(error.message().contains("did not place"), "{error}");
 }

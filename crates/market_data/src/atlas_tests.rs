@@ -186,3 +186,68 @@ fn markets_the_venue_does_not_list_or_size_in_base_are_refused() {
         assert!(format!("{error:#}").contains("listed twice"), "{error:#}");
     });
 }
+
+/// A delta without `prevUpdateId` drops the subscription immediately (so a
+/// same-batch follow-up delta is ignored and a matching `stream.closed` does
+/// not fail the recorder).
+#[test]
+fn missing_prev_update_id_resubscribes_and_ignores_matching_stream_closed() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let messages = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"subscriptionId": "b1", "snapshotSupported": true}}),
+        json!({"jsonrpc": "2.0", "id": 2, "result": {"subscriptionId": "t1", "snapshotSupported": true}}),
+        frame(
+            "order_book",
+            "b1",
+            1,
+            true,
+            json!({"marketId": 4294967297u64, "symbol": "BTCUSDT-PERP", "updateId": "100",
+                   "bids": [["70200", "0.3"]], "asks": [["70300", "1.2"]], "timestamp": now}),
+        ),
+        // Delta missing prevUpdateId -> drops b1 immediately.
+        frame(
+            "order_book",
+            "b1",
+            2,
+            false,
+            json!({"marketId": 4294967297u64, "symbol": "BTCUSDT-PERP", "updateId": "105",
+                   "bids": [["70250", "1"]], "asks": [], "timestamp": now}),
+        ),
+        // Same-batch follow-up delta on b1 must be ignored (not archived).
+        frame(
+            "order_book",
+            "b1",
+            3,
+            false,
+            json!({"marketId": 4294967297u64, "symbol": "BTCUSDT-PERP", "updateId": "106",
+                   "prevUpdateId": "100", "bids": [["70260", "1"]], "asks": [], "timestamp": now}),
+        ),
+        // Matching stream.closed for intentionally dropped b1 must be ignored.
+        json!({"jsonrpc": "2.0", "method": "stream.closed", "params": {"subscriptionId": "b1"}}),
+    ];
+    let socket = runtime.block_on(scripted_socket(2, messages));
+    with_recorder_env(
+        &runtime,
+        "atlas_missing_prev",
+        &[4294967297],
+        &[("ATLAS_WS_URL", Some(socket.url.as_str()))],
+        |root| {
+            let error = runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
+                })
+                .expect("the recorder ends")
+                .expect_err("the venue closed");
+            // Should end from websocket EOF, NOT from stream.closed on b1.
+            assert!(
+                !error.to_string().contains("ATLAS closed a subscription"),
+                "{error:#}"
+            );
+            let files = segment_files(&root.join("market_data/atlas/perp/events/BTCUSDTP"));
+            assert_eq!(files.len(), 1, "{files:?}");
+            // Only the initial snapshot was archived; both post-gap deltas were dropped.
+            assert_eq!(segment_rows(&files[0]), 1);
+        },
+    );
+}
