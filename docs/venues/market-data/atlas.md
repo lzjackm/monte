@@ -7,6 +7,9 @@ Live-only level-delta and trade feed for ATLAS perpetual and spot markets, from 
 | **Products & IDs** | Perpetuals (`ATLAS.BTCUSDTP`) and spot (`ATLAS.ZROUSDT`), addressed by numeric `marketId` (a perp's is `2^32 + id`) |
 | **Book** | One venue snapshot on subscribe (up to 500 levels a side), then absolute level changes (`order_book`, `interval` `0ms`); capped at `max_book_depth_bps` |
 | **Trades vs. book** | Not measured; `trades_lead_the_book` is off |
+| **Per-event updates** | **Event-driven (not fixed-interval conflated)** — `order_book` subscribes at `interval: "0ms"` (no 50 ms conflation) with chained `prevUpdateId` → `updateId` deltas, and `trades` emits one row per trade print (whether each `0ms` book frame is strictly 1:1 with a matching-engine event vs. batched per block is unmeasured). |
+| **Same-event correlation** | **No** — book rows archive `sourceSequence` (`updateId`) and `prevUpdateId`, while trade rows set both to `null` and carry `tradeId`; `streamSeq` (`seq`) is independent per subscription (`order_book` vs. `trades`), and no order, tx, or shared sequence ID links trades to each other or to book updates. |
+| **Venue time ⇒ distinct event** | **Unmeasured (assume No)** — both `order_book` and `trades` carry millisecond `timestamp` (falling back to `receivedTimestampNs` if absent), but clock alignment between the two streams has not been measured (`supports_venue_time: false`). |
 | **Clock** | Replay on receive time; the venue's message `timestamp` (ms) preserved (`supports_venue_time`: **no**, not yet checked) |
 | **Seeding & backfill** | No minute book snapshots; late joiners seed from level updates; **live-only** (no backfill) |
 | **Simulation & trading** | No queue model yet (signals only) · [ATLAS Order Entry](../order-entry/atlas.md) *(perps only)* |
